@@ -5505,6 +5505,7 @@ dependencies = [
  "bitcoin",
  "bitcoincore-rpc",
  "esplora-client",
+ "futures",
  "log",
  "miniscript",
  "serde",

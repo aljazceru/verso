@@ -11,14 +11,18 @@ pub use backend::ChainBackend;
 pub use config::ScanConfig;
 pub use error::VersoError;
 pub use graph::{
-    GraphView, InputInfo, MockGraphBuilder, MockWalletGraph, OutputInfo, ScriptType, WalletGraph,
+    script_type_from_script, GraphView, InputInfo, MockGraphBuilder, MockWalletGraph, OutputInfo,
+    ScriptType, WalletGraph,
 };
 pub use report::Report;
+pub use storage::{clear_cache, default_data_dir};
 
 use crate::backend::{BitcoindBackend, EsploraBackend};
-use crate::config::{BackendConfig, ScanProgress};
+use crate::config::{is_public_esplora_url, BackendConfig, ScanProgress};
 use crate::graph::WalletGraph as WG;
-use crate::report::{FindingCategory, Stats, Summary};
+use crate::report::{
+    sort_by_severity, warning, Finding, FindingCategory, FindingType, Severity, Stats, Summary,
+};
 use crate::scanner::Scanner;
 
 pub async fn scan(config: ScanConfig) -> Result<Report, VersoError> {
@@ -33,12 +37,38 @@ pub async fn scan(config: ScanConfig) -> Result<Report, VersoError> {
         }
     };
 
+    if config.is_cancelled() {
+        return Err(VersoError::InvalidConfig("scan cancelled".into()));
+    }
+
     // 1. Create scanner (parse descriptors + create/load wallet)
     send_progress("init", "Parsing descriptors...");
     let scanner = Scanner::new(&config).await?;
+    let descriptor_warnings = scanner.warnings.clone();
 
     // 2. Create the chain backend
     send_progress("connect", "Connecting to backend...");
+    let mut extra_warnings: Vec<Finding> = Vec::new();
+
+    if let BackendConfig::Esplora { url } = &config.backend {
+        if is_public_esplora_url(url) {
+            extra_warnings.push(warning(
+                FindingType::PublicEsplora,
+                Severity::High,
+                format!(
+                    "Scan queried public Esplora server {url}. Address history is visible to that operator. Prefer Bitcoin Core RPC or a local/Tor Esplora instance."
+                ),
+                serde_json::json!({ "url": url }),
+            ));
+            if !config.allow_public_esplora {
+                return Err(VersoError::InvalidConfig(format!(
+                    "refusing to query public Esplora server {url} without explicit opt-in \
+                     (--allow-public-esplora). Use Bitcoin Core or a local Esplora URL."
+                )));
+            }
+        }
+    }
+
     let backend: Box<dyn ChainBackend> = match &config.backend {
         BackendConfig::Bitcoind { url, auth } => Box::new(
             BitcoindBackend::new(url, auth, config.network)
@@ -50,51 +80,99 @@ pub async fn scan(config: ScanConfig) -> Result<Report, VersoError> {
         ),
     };
 
-    // 3. Consume the scanner and extract the wallet kind so we can mutably sync
-    //    it then move it into WalletGraph::build().
-    let mut wallet_kind = scanner.into_wallet();
+    let (mut wallets, _) = scanner.into_wallets();
 
-    // 4. Sync wallet via backend
+    // 4. Sync each wallet via backend
     send_progress("sync", "Syncing with blockchain...");
-    {
+    for wallet_kind in wallets.iter_mut() {
+        if config.is_cancelled() {
+            return Err(VersoError::InvalidConfig("scan cancelled".into()));
+        }
         let wallet_mut = wallet_kind.as_mut_wallet();
         backend
             .full_sync(wallet_mut, config.progress_tx.as_ref())
             .await?;
+        wallet_kind.persist_if_needed().await?;
     }
 
-    // 5. For persisted wallets, flush staged changes back to the SQLite store.
-    //    Ephemeral wallets skip this step (no-op).
-    wallet_kind.persist_if_needed().await?;
-
-    // 6. Move the WalletKind into WalletGraph::build().  The graph holds it
-    //    and uses as_wallet() / as_mut_wallet() for all subsequent access.
     send_progress("analyze", "Building transaction graph...");
-    let graph = WG::build(wallet_kind, backend.as_ref(), config.network).await?;
+    let graph = WG::build(wallets, backend.as_ref(), config.network, &config).await?;
 
-    // 7. Run all 12 detectors
     send_progress("detect", "Running privacy analysis...");
     let all_detectors = detectors::all_detectors();
     let all_findings = detectors::run_all(&all_detectors, &graph, &config);
 
-    // 8. Separate findings from warnings
-    let (findings, warnings): (Vec<_>, Vec<_>) = all_findings
+    let (mut findings, mut warnings): (Vec<_>, Vec<_>) = all_findings
         .into_iter()
         .partition(|f| f.category == FindingCategory::Finding);
 
-    // 9. Compute stats
+    warnings.extend(extra_warnings);
+
+    for note in descriptor_warnings {
+        warnings.push(warning(
+            FindingType::AmbiguousDescriptor,
+            Severity::Low,
+            note,
+            serde_json::Value::Null,
+        ));
+    }
+
+    if graph.notes.missing_txindex {
+        warnings.push(warning(
+            FindingType::IncompleteScan,
+            Severity::High,
+            "Bitcoin Core appears to be running without -txindex; parent transactions may be missing and some detectors can under-report.",
+            serde_json::json!({ "reason": "missing_txindex" }),
+        ));
+    }
+    if !graph.notes.missing_parent_txids.is_empty() {
+        warnings.push(warning(
+            FindingType::IncompleteScan,
+            Severity::Medium,
+            format!(
+                "{} parent transaction(s) could not be fetched; ancestry-based detectors may be incomplete.",
+                graph.notes.missing_parent_txids.len()
+            ),
+            serde_json::json!({
+                "reason": "missing_parent_txs",
+                "txids": graph.notes.missing_parent_txids.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+            }),
+        ));
+    }
+    if graph.notes.ancestry_depth_hit {
+        warnings.push(warning(
+            FindingType::IncompleteScan,
+            Severity::Low,
+            format!(
+                "Ancestry walk stopped at the configured depth limit ({}).",
+                config.ancestry_depth
+            ),
+            serde_json::json!({ "reason": "ancestry_depth", "depth": config.ancestry_depth }),
+        ));
+    }
+
+    if derivation_limit_reached(&graph, config.derivation_limit) {
+        warnings.push(warning(
+            FindingType::IncompleteScan,
+            Severity::Medium,
+            format!(
+                "Scan reached derivation_limit ({}) on a used address; later addresses may have been skipped.",
+                config.derivation_limit
+            ),
+            serde_json::json!({ "reason": "derivation_limit", "limit": config.derivation_limit }),
+        ));
+    }
+
+    sort_by_severity(&mut findings);
+    sort_by_severity(&mut warnings);
+
     let stats = Stats {
         transactions_analyzed: graph.our_txids().len(),
         addresses_derived: graph.our_addresses().len(),
         total_utxos: graph.utxos().len(),
     };
 
-    // 10. Compute summary
-    let summary = Summary {
-        findings: findings.len(),
-        warnings: warnings.len(),
-        clean: findings.is_empty() && warnings.is_empty(),
-    };
+    let summary = Summary::from_findings(&findings, &warnings);
 
     Ok(Report {
         findings,
@@ -102,6 +180,33 @@ pub async fn scan(config: ScanConfig) -> Result<Report, VersoError> {
         stats,
         summary,
     })
+}
+
+fn derivation_limit_reached(graph: &dyn crate::graph::GraphView, limit: u32) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    // If the wallet revealed `limit` addresses (indices 0..limit-1) and the last
+    // revealed address appears in history, later activity may have been missed.
+    let addrs = graph.our_addresses();
+    if addrs.len() < (limit as usize) * 2 {
+        return false;
+    }
+    let last_ext = &addrs[limit as usize - 1];
+    let last_int = addrs.last();
+    let used = |addr: &bitcoin::Address| {
+        graph.our_txids().iter().any(|txid| {
+            graph
+                .output_addresses(*txid)
+                .iter()
+                .any(|o| o.address.as_ref() == Some(addr))
+                || graph
+                    .input_addresses(*txid)
+                    .iter()
+                    .any(|i| i.address.as_ref() == Some(addr))
+        })
+    };
+    used(last_ext) || last_int.map(used).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -128,12 +233,9 @@ mod tests {
             backend: BackendConfig::Esplora {
                 url: "https://mempool.space/testnet/api".to_string(),
             },
-            known_risky_txids: None,
-            known_exchange_txids: None,
             derivation_limit: 5,
-            data_dir: None,
-            ephemeral: true,
-            progress_tx: None,
+            allow_public_esplora: true,
+            ..ScanConfig::unit_test()
         }
     }
 
@@ -143,9 +245,8 @@ mod tests {
     async fn test_scanner_extract_ephemeral_wallet() {
         let config = ephemeral_config();
         let scanner = Scanner::new(&config).await.expect("Scanner::new failed");
-        let wallet_kind = scanner.into_wallet();
-        // as_wallet() must succeed without panicking.
-        let _wallet = wallet_kind.as_wallet();
+        let (wallets, _) = scanner.into_wallets();
+        let _wallet = wallets[0].as_wallet();
     }
 
     /// Verify the finding/warning partition logic independently.
@@ -198,11 +299,7 @@ mod tests {
             total_utxos: 0,
         };
 
-        let summary = Summary {
-            findings: findings.len(),
-            warnings: warnings.len(),
-            clean: findings.is_empty() && warnings.is_empty(),
-        };
+        let summary = Summary::from_findings(&findings, &warnings);
 
         assert!(summary.clean);
         assert_eq!(summary.findings, 0);

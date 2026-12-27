@@ -30,7 +30,8 @@ impl Detector for ExchangeOriginDetector {
                 None => continue,
             };
 
-            if tx.input.is_empty() || tx.input.iter().all(|inp| inp.previous_output.is_null()) {
+            // Skip coinbase transactions. Empty mock inputs are treated as receives.
+            if !tx.input.is_empty() && tx.input.iter().all(|inp| inp.previous_output.is_null()) {
                 continue;
             }
 
@@ -76,7 +77,8 @@ impl Detector for ExchangeOriginDetector {
                 }
             }
 
-            if signals.len() >= 2 {
+            let known_hit = signals.iter().any(|s| s == "known_exchange_txid");
+            if known_hit || signals.len() >= 2 {
                 findings.push(Finding {
                     finding_type: FindingType::ExchangeOrigin,
                     severity: Severity::Medium,
@@ -117,24 +119,12 @@ mod tests {
     };
 
     use super::*;
-    use crate::config::{BackendConfig, ScanConfig};
+    use crate::config::ScanConfig;
     use crate::graph::MockGraphBuilder;
     use crate::report::FindingType;
 
     fn test_config() -> ScanConfig {
-        ScanConfig {
-            descriptors: vec![],
-            network: Network::Regtest,
-            backend: BackendConfig::Esplora {
-                url: "http://localhost".to_string(),
-            },
-            known_risky_txids: None,
-            known_exchange_txids: None,
-            derivation_limit: 1000,
-            data_dir: None,
-            ephemeral: true,
-            progress_tx: None,
-        }
+        ScanConfig::unit_test()
     }
 
     fn make_txid(n: u8) -> Txid {
@@ -268,5 +258,28 @@ mod tests {
         assert_eq!(f.finding_type, FindingType::ExchangeOrigin);
         let signals = f.details["signals"].as_array().unwrap();
         assert!(signals.len() >= 2);
+    }
+
+    #[test]
+    fn test_known_exchange_txid_alone_triggers() {
+        use std::collections::HashSet;
+        let our_addr = p2tr_addr();
+        let txid = make_txid(7);
+        let graph = MockGraphBuilder::new()
+            .with_address(our_addr.clone())
+            .with_spend_tx(txid, vec![], vec![(our_addr.clone(), 100_000, false)])
+            .build();
+
+        let mut known = HashSet::new();
+        known.insert(txid);
+        let config = ScanConfig {
+            known_exchange_txids: Some(known),
+            ..test_config()
+        };
+        let findings = ExchangeOriginDetector.detect(&graph, &config);
+        assert!(
+            !findings.is_empty(),
+            "explicit known_exchange_txid must trigger on its own"
+        );
     }
 }

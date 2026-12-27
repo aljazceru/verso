@@ -1,6 +1,6 @@
 # verso
 
-Bitcoin wallet privacy analyzer. Given wallet descriptors, syncs transaction history via Bitcoin Core RPC or Esplora and runs 12 heuristic detectors to find privacy leaks. 
+Bitcoin wallet privacy analyzer. Given wallet descriptors, syncs transaction history via Bitcoin Core RPC or Esplora and runs heuristic detectors to find privacy leaks, including currently funded outputs whose public keys are already exposed on-chain (quantum-vulnerable).
 Currently available both as GUI or CLI, mobile versions might be available soon. 
 
 ## Crates
@@ -13,7 +13,7 @@ Currently available both as GUI or CLI, mobile versions might be available soon.
 
 ## Detectors
 
-Address reuse, common-input-ownership (CIOH), dust outputs, dust spending, change detection, consolidation patterns, script type mixing, cluster merge, UTXO age analysis, exchange origin, taint analysis, behavioral patterns.
+Address reuse, common-input-ownership (CIOH), dust outputs, dust spending, change detection, consolidation patterns, script type mixing, cluster merge, UTXO age analysis, exchange origin, taint analysis, behavioral patterns, and exposed public keys (quantum vulnerability).
 
 ## Usage
 
@@ -21,10 +21,11 @@ Address reuse, common-input-ownership (CIOH), dust outputs, dust spending, chang
 verso <DESCRIPTOR> [DESCRIPTOR] [OPTIONS]
 ```
 
-Supports Esplora and Bitcoin Core RPC backends.
+Prefer Bitcoin Core RPC or a local Esplora instance. Public Esplora servers (`blockstream.info`, `mempool.space`) see every address in the wallet; the CLI requires `--allow-public-esplora` before querying them.
 
 ```
-verso "wpkh(xpub.../0/*)" "wpkh(xpub.../1/*)" --network mainnet --backend esplora
+verso "wpkh(xpub.../0/*)" "wpkh(xpub.../1/*)" --network mainnet --backend bitcoind --bitcoind-cookie ~/.bitcoin/.cookie
+verso "tr(xpub.../<0;1>/*)" --network mainnet --backend esplora --esplora-url http://127.0.0.1:3002
 ```
 
 ## Build
@@ -32,6 +33,11 @@ verso "wpkh(xpub.../0/*)" "wpkh(xpub.../1/*)" --network mainnet --backend esplor
 ```
 cargo build --release
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
 
 ## Screenshots 
 <img width="1121" height="945" alt="image" src="https://github.com/user-attachments/assets/686cfba2-9120-40b9-aa87-0cefdf3e2d4e" />

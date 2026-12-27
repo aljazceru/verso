@@ -74,9 +74,11 @@
 
 /* ─── Base ───────────────────────────────────────────────────────────────── */
 
---font: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, monospace;
---radius: 5px;
---transition: 0.14s ease;
+:root {
+  --font: ui-monospace, 'Cascadia Code', 'Fira Code', 'SFMono-Regular', Menlo, Consolas, monospace;
+  --radius: 5px;
+  --transition: 0.14s ease;
+}
 
 *, *::before, *::after { box-sizing: border-box; }
 
@@ -84,7 +86,7 @@ html, body {
   margin: 0; padding: 0;
   background: var(--bg);
   color: var(--text-primary);
-  font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, monospace;
+  font-family: ui-monospace, 'Cascadia Code', 'Fira Code', 'SFMono-Regular', Menlo, Consolas, monospace;
   font-size: 14px;
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;

@@ -98,23 +98,11 @@ mod tests {
     use bitcoin::{Network, Txid};
 
     use super::*;
-    use crate::config::{BackendConfig, ScanConfig};
+    use crate::config::ScanConfig;
     use crate::graph::MockGraphBuilder;
 
     fn test_config() -> ScanConfig {
-        ScanConfig {
-            descriptors: vec![],
-            network: Network::Regtest,
-            backend: BackendConfig::Esplora {
-                url: "http://localhost".to_string(),
-            },
-            known_risky_txids: None,
-            known_exchange_txids: None,
-            derivation_limit: 1000,
-            data_dir: None,
-            ephemeral: true,
-            progress_tx: None,
-        }
+        ScanConfig::unit_test()
     }
 
     fn make_txid(hex: &str) -> Txid {

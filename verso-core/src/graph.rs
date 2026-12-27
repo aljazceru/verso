@@ -1,12 +1,15 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-
 use bdk_chain::ChainPosition;
 use bdk_wallet::{KeychainKind, Wallet};
+use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::{
     Address, AddressType, Amount, FeeRate, Network, Script, ScriptBuf, Transaction, Txid,
 };
+use futures::stream::{self, StreamExt};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 
 use crate::backend::ChainBackend;
+use crate::config::ScanConfig;
 use crate::error::VersoError;
 use crate::scanner::WalletKind;
 
@@ -19,7 +22,10 @@ pub enum ScriptType {
     P2sh,
     P2shP2wpkh,
     P2wpkh,
+    P2wsh,
     P2tr,
+    P2pk,
+    BareMultisig,
     Unknown,
 }
 
@@ -71,14 +77,32 @@ pub struct UtxoInfo {
 fn script_type_from_address(addr: &Address) -> ScriptType {
     match addr.address_type() {
         Some(AddressType::P2pkh) => ScriptType::P2pkh,
-        Some(AddressType::P2sh) => {
-            // P2SH wrapping P2WPKH is a common pattern; we can't distinguish
-            // purely from the address type alone, so map all P2SH to P2sh.
-            ScriptType::P2sh
-        }
+        Some(AddressType::P2sh) => ScriptType::P2sh,
         Some(AddressType::P2wpkh) => ScriptType::P2wpkh,
+        Some(AddressType::P2wsh) => ScriptType::P2wsh,
         Some(AddressType::P2tr) => ScriptType::P2tr,
         _ => ScriptType::Unknown,
+    }
+}
+
+/// Classify a raw scriptPubKey, including non-address forms such as P2PK.
+pub fn script_type_from_script(script: &Script) -> ScriptType {
+    if script.is_p2pkh() {
+        ScriptType::P2pkh
+    } else if script.is_p2sh() {
+        ScriptType::P2sh
+    } else if script.is_p2wpkh() {
+        ScriptType::P2wpkh
+    } else if script.is_p2wsh() {
+        ScriptType::P2wsh
+    } else if script.is_p2tr() {
+        ScriptType::P2tr
+    } else if script.is_p2pk() {
+        ScriptType::P2pk
+    } else if script.is_multisig() {
+        ScriptType::BareMultisig
+    } else {
+        ScriptType::Unknown
     }
 }
 
@@ -130,65 +154,142 @@ pub trait GraphView: Send + Sync {
 
 // ─── WalletGraph ─────────────────────────────────────────────────────────────
 
-/// Pre-fetched wallet transaction graph backed by a real BDK `Wallet`.
+/// Notes collected while building the graph (missing parents, depth limits, …).
+#[derive(Debug, Clone, Default)]
+pub struct GraphBuildNotes {
+    pub missing_txindex: bool,
+    pub missing_parent_txids: Vec<Txid>,
+    pub ancestry_depth_hit: bool,
+}
+
+/// Pre-fetched wallet transaction graph backed by one or more BDK wallets.
 pub struct WalletGraph {
-    wallet: WalletKind,
+    wallets: Vec<WalletKind>,
     network: Network,
     tx_cache: HashMap<Txid, Transaction>,
     input_cache: HashMap<Txid, Vec<InputInfo>>,
     output_cache: HashMap<Txid, Vec<OutputInfo>>,
     /// Scripts belonging to the internal (change) keychain.
     internal_scripts: HashSet<ScriptBuf>,
+    pub notes: GraphBuildNotes,
 }
 
 impl WalletGraph {
     /// Build a `WalletGraph` by fetching all transactions through the given backend.
     pub async fn build(
-        wallet: WalletKind,
+        wallets: Vec<WalletKind>,
         backend: &dyn ChainBackend,
         network: Network,
+        config: &ScanConfig,
     ) -> Result<Self, VersoError> {
-        // Borrow the inner Wallet for all read operations.
-        let w: &Wallet = wallet.as_wallet();
+        let mut notes = GraphBuildNotes {
+            missing_txindex: !backend.has_full_tx_index(),
+            ..GraphBuildNotes::default()
+        };
 
         // Pre-build a set of internal-keychain scripts for fast is_change() look-ups.
-        // Use all *revealed* addresses (not just unused ones) so active wallets
-        // that have spent from the internal keychain are correctly identified.
-        let internal_scripts: HashSet<ScriptBuf> =
-            revealed_addresses(w, KeychainKind::Internal, network)
-                .map(|addr| addr.script_pubkey())
-                .collect();
+        let mut internal_scripts: HashSet<ScriptBuf> = HashSet::new();
+        let mut seed_txids: Vec<Txid> = Vec::new();
+        for wallet in &wallets {
+            let w: &Wallet = wallet.as_wallet();
+            internal_scripts.extend(
+                revealed_addresses(w, KeychainKind::Internal, network)
+                    .map(|addr| addr.script_pubkey()),
+            );
+            seed_txids.extend(w.transactions().map(|wt| wt.tx_node.txid));
+        }
 
-        // ── 1. Fetch full transactions ────────────────────────────────────────
-        // Start with wallet transactions and recursively fetch parent txs needed for
-        // input attribution, so detectors have complete ancestry context.
+        let mut disk_cache = load_tx_cache(config.data_dir.as_deref());
+
+        // ── 1. Fetch full transactions with bounded ancestry + parallelism ──
         let mut tx_cache: HashMap<Txid, Transaction> = HashMap::new();
-        let mut queued: VecDeque<Txid> = w.transactions().map(|wt| wt.tx_node.txid).collect();
+        let mut queued: VecDeque<(Txid, u32)> = seed_txids.into_iter().map(|t| (t, 0)).collect();
         let mut seen: HashSet<Txid> = HashSet::new();
+        let concurrency = config.fetch_concurrency.max(1);
+        let max_depth = config.ancestry_depth;
 
-        while let Some(txid) = queued.pop_front() {
-            if !seen.insert(txid) {
-                continue;
+        while !queued.is_empty() {
+            if config.is_cancelled() {
+                return Err(VersoError::InvalidConfig("scan cancelled".into()));
             }
 
-            let full_tx = match backend.get_tx(txid).await {
-                Ok(Some(tx)) => tx,
-                Ok(None) => continue,
-                Err(err) => return Err(err),
-            };
+            let mut batch: Vec<(Txid, u32)> = Vec::new();
+            while batch.len() < concurrency {
+                match queued.pop_front() {
+                    Some((txid, depth)) => {
+                        if seen.insert(txid) {
+                            batch.push((txid, depth));
+                        }
+                    }
+                    None => break,
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
 
-            let new_parents = full_tx
-                .input
-                .iter()
-                .map(|inp| inp.previous_output)
-                .filter(|outpoint| !outpoint.is_null())
-                .map(|outpoint| outpoint.txid)
-                .filter(|parent| !seen.contains(parent))
-                .collect::<Vec<_>>();
+            let fetches = stream::iter(batch.into_iter().map(|(txid, depth)| {
+                let cached = disk_cache
+                    .get(&txid)
+                    .cloned()
+                    .or_else(|| tx_cache.get(&txid).cloned());
+                async move {
+                    if let Some(tx) = cached {
+                        return (txid, depth, Ok(Some(tx)));
+                    }
+                    let result = backend.get_tx(txid).await;
+                    (txid, depth, result)
+                }
+            }))
+            .buffer_unordered(concurrency);
 
-            tx_cache.insert(txid, full_tx);
-            queued.extend(new_parents);
+            let results: Vec<_> = fetches.collect().await;
+
+            for (txid, depth, result) in results {
+                let full_tx = match result {
+                    Ok(Some(tx)) => tx,
+                    Ok(None) => {
+                        notes.missing_parent_txids.push(txid);
+                        continue;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string().to_lowercase();
+                        if msg.contains("txindex") {
+                            notes.missing_txindex = true;
+                            notes.missing_parent_txids.push(txid);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
+
+                disk_cache.insert(txid, full_tx.clone());
+
+                if depth < max_depth {
+                    let new_parents = full_tx
+                        .input
+                        .iter()
+                        .map(|inp| inp.previous_output)
+                        .filter(|outpoint| !outpoint.is_null())
+                        .map(|outpoint| outpoint.txid)
+                        .filter(|parent| !seen.contains(parent))
+                        .collect::<Vec<_>>();
+                    for parent in new_parents {
+                        queued.push_back((parent, depth + 1));
+                    }
+                } else if full_tx
+                    .input
+                    .iter()
+                    .any(|inp| !inp.previous_output.is_null())
+                {
+                    notes.ancestry_depth_hit = true;
+                }
+
+                tx_cache.insert(txid, full_tx);
+            }
         }
+
+        persist_tx_cache(config.data_dir.as_deref(), &disk_cache);
 
         // ── 2. Resolve inputs and outputs ────────────────────────────────────
         // We iterate over a collected snapshot so we can borrow tx_cache freely
@@ -204,16 +305,14 @@ impl WalletGraph {
                 None => continue,
             };
 
-            // Re-borrow the wallet for each iteration (no long-lived borrow).
-            let w: &Wallet = wallet.as_wallet();
-
-            // Outputs
             let outputs: Vec<OutputInfo> = tx
                 .output
                 .iter()
                 .map(|out| {
                     let addr = Address::from_script(&out.script_pubkey, network).ok();
-                    let is_ours = w.is_mine(out.script_pubkey.clone());
+                    let is_ours = wallets
+                        .iter()
+                        .any(|wk| wk.as_wallet().is_mine(out.script_pubkey.clone()));
                     let is_change = is_ours && internal_scripts.contains(&out.script_pubkey);
                     OutputInfo {
                         address: addr,
@@ -226,7 +325,6 @@ impl WalletGraph {
                 .collect();
             output_cache.insert(*txid, outputs);
 
-            // Inputs — look up parent tx to get spending value
             let inputs: Vec<InputInfo> = tx
                 .input
                 .iter()
@@ -237,7 +335,9 @@ impl WalletGraph {
                         if let Some(parent_out) = parent_tx.output.get(vout) {
                             let addr =
                                 Address::from_script(&parent_out.script_pubkey, network).ok();
-                            let is_ours = w.is_mine(parent_out.script_pubkey.clone());
+                            let is_ours = wallets
+                                .iter()
+                                .any(|wk| wk.as_wallet().is_mine(parent_out.script_pubkey.clone()));
                             return InputInfo {
                                 address: addr,
                                 script: parent_out.script_pubkey.clone(),
@@ -246,7 +346,6 @@ impl WalletGraph {
                             };
                         }
                     }
-                    // Coinbase or missing parent
                     InputInfo {
                         address: None,
                         script: ScriptBuf::default(),
@@ -259,12 +358,13 @@ impl WalletGraph {
         }
 
         Ok(WalletGraph {
-            wallet,
+            wallets,
             network,
             tx_cache,
             input_cache,
             output_cache,
             internal_scripts,
+            notes,
         })
     }
 
@@ -299,43 +399,83 @@ impl WalletGraph {
     }
 }
 
+fn tx_cache_path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join("verso_txcache.json")
+}
+
+fn load_tx_cache(data_dir: Option<&Path>) -> HashMap<Txid, Transaction> {
+    let Some(dir) = data_dir else {
+        return HashMap::new();
+    };
+    let path = tx_cache_path(dir);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return HashMap::new();
+    };
+    let Ok(map) = serde_json::from_slice::<HashMap<String, String>>(&bytes) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (txid_s, hex) in map {
+        if let (Ok(txid), Ok(tx)) = (txid_s.parse::<Txid>(), deserialize_hex::<Transaction>(&hex)) {
+            out.insert(txid, tx);
+        }
+    }
+    out
+}
+
+fn persist_tx_cache(data_dir: Option<&Path>, cache: &HashMap<Txid, Transaction>) {
+    let Some(dir) = data_dir else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dir);
+    let map: HashMap<String, String> = cache
+        .iter()
+        .map(|(txid, tx)| (txid.to_string(), serialize_hex(tx)))
+        .collect();
+    if let Ok(json) = serde_json::to_vec(&map) {
+        let _ = std::fs::write(tx_cache_path(dir), json);
+    }
+}
+
 impl GraphView for WalletGraph {
     fn our_addresses(&self) -> Vec<Address> {
-        let w = self.wallet.as_wallet();
         let mut addrs: Vec<Address> = Vec::new();
-
-        for addr in revealed_addresses(w, KeychainKind::External, self.network) {
-            addrs.push(addr);
+        for wallet in &self.wallets {
+            let w = wallet.as_wallet();
+            for addr in revealed_addresses(w, KeychainKind::External, self.network) {
+                addrs.push(addr);
+            }
+            for addr in revealed_addresses(w, KeychainKind::Internal, self.network) {
+                addrs.push(addr);
+            }
         }
-
-        for addr in revealed_addresses(w, KeychainKind::Internal, self.network) {
-            addrs.push(addr);
-        }
-
-        // Already in order (external first, then internal), no need to re-sort.
         addrs
     }
 
     fn our_txids(&self) -> Vec<Txid> {
-        let mut txs: Vec<_> = self.wallet.as_wallet().transactions().collect();
-
-        txs.sort_by(|a, b| {
-            let key_a = match &a.chain_position {
-                ChainPosition::Confirmed { anchor, .. } => (0u8, anchor.block_id.height, 0u32),
-                ChainPosition::Unconfirmed { .. } => (1u8, u32::MAX, 0u32),
-            };
-            let key_b = match &b.chain_position {
-                ChainPosition::Confirmed { anchor, .. } => (0u8, anchor.block_id.height, 0u32),
-                ChainPosition::Unconfirmed { .. } => (1u8, u32::MAX, 0u32),
-            };
-            key_a.cmp(&key_b)
-        });
-
-        txs.iter().map(|t| t.tx_node.txid).collect()
+        let mut seen = HashSet::new();
+        let mut keyed: Vec<(u8, u32, Txid)> = Vec::new();
+        for wallet in &self.wallets {
+            for t in wallet.as_wallet().transactions() {
+                let txid = t.tx_node.txid;
+                if !seen.insert(txid) {
+                    continue;
+                }
+                let key = match &t.chain_position {
+                    ChainPosition::Confirmed { anchor, .. } => (0u8, anchor.block_id.height, txid),
+                    ChainPosition::Unconfirmed { .. } => (1u8, u32::MAX, txid),
+                };
+                keyed.push(key);
+            }
+        }
+        keyed.sort();
+        keyed.into_iter().map(|(_, _, txid)| txid).collect()
     }
 
     fn is_ours(&self, script: &Script) -> bool {
-        self.wallet.as_wallet().is_mine(script.to_owned())
+        self.wallets
+            .iter()
+            .any(|wk| wk.as_wallet().is_mine(script.to_owned()))
     }
 
     fn is_change(&self, script: &Script) -> bool {
@@ -366,10 +506,11 @@ impl GraphView for WalletGraph {
     }
 
     fn utxos(&self) -> Vec<UtxoInfo> {
-        let w = self.wallet.as_wallet();
-        let tip = w.latest_checkpoint().height();
-        w.list_unspent()
-            .map(|utxo| {
+        let mut out = Vec::new();
+        for wallet in &self.wallets {
+            let w = wallet.as_wallet();
+            let tip = w.latest_checkpoint().height();
+            out.extend(w.list_unspent().map(|utxo| {
                 let addr = Address::from_script(&utxo.txout.script_pubkey, self.network).ok();
                 let confs = match utxo.chain_position {
                     ChainPosition::Confirmed { anchor, .. } => {
@@ -386,21 +527,26 @@ impl GraphView for WalletGraph {
                     confirmations: confs,
                     is_change: utxo.keychain == KeychainKind::Internal,
                 }
-            })
-            .collect()
+            }));
+        }
+        out
     }
 
     fn confirmations(&self, txid: Txid) -> Option<u32> {
-        let w = self.wallet.as_wallet();
-        let wallet_tx = w.get_tx(txid)?;
-        let tip_height = w.latest_checkpoint().height();
-        match wallet_tx.chain_position {
-            ChainPosition::Confirmed { anchor, .. } => {
-                let conf_height = anchor.block_id.height;
-                Some(tip_height.saturating_sub(conf_height).saturating_add(1))
+        for wallet in &self.wallets {
+            let w = wallet.as_wallet();
+            if let Some(wallet_tx) = w.get_tx(txid) {
+                let tip_height = w.latest_checkpoint().height();
+                return match wallet_tx.chain_position {
+                    ChainPosition::Confirmed { anchor, .. } => {
+                        let conf_height = anchor.block_id.height;
+                        Some(tip_height.saturating_sub(conf_height).saturating_add(1))
+                    }
+                    ChainPosition::Unconfirmed { .. } => None,
+                };
             }
-            ChainPosition::Unconfirmed { .. } => None,
         }
+        None
     }
 
     fn fee_rate(&self, tx: &Transaction) -> Option<FeeRate> {

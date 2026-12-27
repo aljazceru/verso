@@ -1,8 +1,8 @@
 use crate::state::Screen;
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
-use verso_core::config::{BackendConfig, BitcoindAuth, ScanConfig};
 use std::path::PathBuf;
+use verso_core::config::{BackendConfig, BitcoindAuth, ScanConfig};
 
 const MAX_LOG_LINES: usize = 250;
 
@@ -31,15 +31,26 @@ pub fn InputView(
     scan_error: Signal<Option<String>>,
     log: Signal<Vec<String>>,
     rpc_test_status: Signal<Option<String>>,
+    scan_percent: Signal<f32>,
+    cancel_flag: Signal<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    scan_network: Signal<String>,
 ) -> Element {
     let mut network = use_signal(|| "mainnet".to_string());
     let mut backend_type = use_signal(|| "bitcoind".to_string());
-    let mut esplora_url = use_signal(|| "https://mempool.space/api".to_string());
+    let mut esplora_url = use_signal(|| "http://127.0.0.1:3002".to_string());
+    let mut allow_public_esplora = use_signal(|| false);
+    let mut persist_cache = use_signal(|| true);
+    let mut known_risky = use_signal(String::new);
+    let mut known_exchange = use_signal(String::new);
+    let mut derivation_limit = use_signal(|| "1000".to_string());
     let mut bitcoind_url = use_signal(|| "http://127.0.0.1:8332".to_string());
     let mut bitcoind_cookie = use_signal(String::new);
     let mut bitcoind_user = use_signal(String::new);
     let mut bitcoind_pass = use_signal(String::new);
     let mut rpc_test_status = rpc_test_status;
+    let mut scan_percent = scan_percent;
+    let cancel_flag = cancel_flag;
+    let mut scan_network = scan_network;
 
     let on_submit = move |_| {
         let desc_val = descriptor();
@@ -59,28 +70,15 @@ pub fn InputView(
             return;
         }
 
-        if descs.len() > 2 {
-            scan_error.set(Some(
-                "Please provide at most two descriptors (external + internal), one per line."
-                    .into(),
-            ));
-            screen.set(Screen::Error);
-            return;
-        }
-
-        let network_parsed = match network().as_str() {
-            "mainnet" | "bitcoin" => bitcoin::Network::Bitcoin,
-            "testnet" | "testnet4" => bitcoin::Network::Testnet,
-            "regtest" => bitcoin::Network::Regtest,
-            other => {
-                scan_error.set(Some(format!(
-                    "Unknown network: {}. Use mainnet, testnet4, or regtest.",
-                    other
-                )));
+        let network_parsed = match parse_gui_network(network().as_str()) {
+            Ok(n) => n,
+            Err(msg) => {
+                scan_error.set(Some(msg));
                 screen.set(Screen::Error);
                 return;
             }
         };
+        scan_network.set(network().clone());
 
         let backend = if backend_type() == "bitcoind" {
             let rpc_url = bitcoind_url().trim().to_string();
@@ -121,14 +119,18 @@ pub fn InputView(
                 BitcoindAuth::UserPass { user, pass }
             };
 
-            BackendConfig::Bitcoind {
-                url: rpc_url,
-                auth,
-            }
+            BackendConfig::Bitcoind { url: rpc_url, auth }
         } else {
             let url = esplora_url().trim().to_string();
             if url.is_empty() {
                 scan_error.set(Some("Esplora URL cannot be empty.".into()));
+                screen.set(Screen::Error);
+                return;
+            }
+            if verso_core::config::is_public_esplora_url(&url) && !allow_public_esplora() {
+                scan_error.set(Some(
+                    "Public Esplora servers see every address in this wallet. Enable the opt-in checkbox, or use Bitcoin Core / a local Esplora URL.".into(),
+                ));
                 screen.set(Screen::Error);
                 return;
             }
@@ -139,16 +141,49 @@ pub fn InputView(
         let (progress_tx, mut progress_rx) =
             tokio::sync::mpsc::unbounded_channel::<verso_core::config::ScanProgress>();
 
+        let parse_csv = |s: String| -> Option<std::collections::HashSet<bitcoin::Txid>> {
+            let mut set = std::collections::HashSet::new();
+            for part in s.split(',') {
+                let t = part.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(txid) = t.parse() {
+                    set.insert(txid);
+                }
+            }
+            if set.is_empty() {
+                None
+            } else {
+                Some(set)
+            }
+        };
+
+        let limit = derivation_limit().parse::<u32>().unwrap_or(1000);
+        let persist = persist_cache();
+        let data_dir = if persist {
+            Some(verso_core::default_data_dir())
+        } else {
+            None
+        };
+
+        cancel_flag().store(false, std::sync::atomic::Ordering::Relaxed);
+        scan_percent.set(0.0);
+        let cancel = cancel_flag();
+
         let config = ScanConfig {
             descriptors: descs,
             network: network_parsed,
             backend,
-            known_risky_txids: None,
-            known_exchange_txids: None,
-            derivation_limit: 1000,
-            data_dir: None,
-            ephemeral: true,
+            known_risky_txids: parse_csv(known_risky()),
+            known_exchange_txids: parse_csv(known_exchange()),
+            derivation_limit: limit,
+            data_dir,
+            ephemeral: !persist,
             progress_tx: Some(progress_tx),
+            allow_public_esplora: allow_public_esplora(),
+            cancel: Some(cancel),
+            ..ScanConfig::defaults()
         };
 
         let backend_diag = match &config.backend {
@@ -156,8 +191,8 @@ pub fn InputView(
                 BitcoindAuth::Cookie(_) => {
                     format!("bitcoind(auth=cookie file, url={url})")
                 }
-                BitcoindAuth::UserPass { user, .. } => {
-                    format!("bitcoind(auth=user/pass: {user}, url={url})")
+                BitcoindAuth::UserPass { .. } => {
+                    format!("bitcoind(auth=user/pass, url={url})")
                 }
             },
             BackendConfig::Esplora { url } => {
@@ -203,7 +238,11 @@ pub fn InputView(
                 runtime.block_on(verso_core::scan(config))
             });
 
+            let mut scan_percent_s = scan_percent;
             while let Some(p) = progress_rx.recv().await {
+                if let Some(pct) = p.percent {
+                    scan_percent_s.set(pct);
+                }
                 let mut lines = log_s.write();
                 push_log_line(&mut lines, format!("[{}] {}", p.phase, p.message));
             }
@@ -281,8 +320,7 @@ pub fn InputView(
 
         if !(has_cookie || (has_user && has_pass)) {
             rpc_test_status.set(Some(
-                "Bitcoind test requires either cookie file, or both username and password."
-                    .into(),
+                "Bitcoind test requires either cookie file, or both username and password.".into(),
             ));
             return;
         }
@@ -332,7 +370,7 @@ pub fn InputView(
                     placeholder: "wpkh([fingerprint/84'/0'/0']xpub.../0/*)\n— or paste a bare xpub / zpub / tpub"
                 }
                 p { class: "form-hint",
-                    "One or two descriptors (external + internal), one per line. Bare extended keys are auto-wrapped."
+                    "One or more descriptors, one per line. Multipath <0;1>/* and extra script-type pairs (wpkh + tr) are supported. Bare extended keys are auto-wrapped."
                 }
             }
 
@@ -345,6 +383,8 @@ pub fn InputView(
                         onchange: move |e| network.set(e.value()),
                         option { value: "mainnet", "MAINNET" }
                         option { value: "testnet", "TESTNET" }
+                        option { value: "testnet4", "TESTNET4" }
+                        option { value: "signet", "SIGNET" }
                         option { value: "regtest", "REGTEST" }
                     }
                 }
@@ -368,6 +408,21 @@ pub fn InputView(
                         class: "form-input",
                         value: esplora_url(),
                         oninput: move |e| esplora_url.set(e.value()),
+                    }
+                    p { class: "form-hint",
+                        "Prefer a local Esplora/electrs URL (http://127.0.0.1:3002) or Bitcoin Core. Public servers such as mempool.space and blockstream.info learn every address in the wallet."
+                    }
+                }
+                if verso_core::config::is_public_esplora_url(&esplora_url()) {
+                    div { class: "form-field",
+                        label { class: "form-label",
+                            input {
+                                r#type: "checkbox",
+                                checked: allow_public_esplora(),
+                                onchange: move |e| allow_public_esplora.set(e.checked()),
+                            }
+                            " I understand this public Esplora server will see my wallet addresses"
+                        }
                     }
                 }
             }
@@ -423,6 +478,57 @@ pub fn InputView(
                 }
             }
 
+            div { class: "form-field",
+                label { class: "form-label", "Known risky txids" }
+                input {
+                    r#type: "text",
+                    class: "form-input",
+                    placeholder: "comma-separated txids",
+                    value: known_risky(),
+                    oninput: move |e| known_risky.set(e.value()),
+                }
+            }
+            div { class: "form-field",
+                label { class: "form-label", "Known exchange txids" }
+                input {
+                    r#type: "text",
+                    class: "form-input",
+                    placeholder: "comma-separated txids",
+                    value: known_exchange(),
+                    oninput: move |e| known_exchange.set(e.value()),
+                }
+            }
+            div { class: "form-field",
+                label { class: "form-label", "Derivation limit" }
+                input {
+                    r#type: "text",
+                    class: "form-input",
+                    value: derivation_limit(),
+                    oninput: move |e| derivation_limit.set(e.value()),
+                }
+            }
+            div { class: "form-field",
+                label { class: "form-label",
+                    input {
+                        r#type: "checkbox",
+                        checked: persist_cache(),
+                        onchange: move |e| persist_cache.set(e.checked()),
+                    }
+                    " Persist SQLite wallet cache between scans"
+                }
+            }
+            button {
+                class: "btn-secondary",
+                onclick: move |_| {
+                    let dir = verso_core::default_data_dir();
+                    match verso_core::clear_cache(&dir) {
+                        Ok(n) => rpc_test_status.set(Some(format!("Cleared {n} cache file(s)"))),
+                        Err(e) => rpc_test_status.set(Some(format!("Cache clear failed: {e}"))),
+                    }
+                },
+                "Clear cache / rescan"
+            }
+
             button {
                 class: "btn-analyze",
                 onclick: on_submit,
@@ -431,5 +537,18 @@ pub fn InputView(
                 "Analyze Wallet"
             }
         }
+    }
+}
+
+fn parse_gui_network(name: &str) -> Result<bitcoin::Network, String> {
+    match name {
+        "mainnet" | "bitcoin" => Ok(bitcoin::Network::Bitcoin),
+        "testnet" | "testnet3" => Ok(bitcoin::Network::Testnet),
+        "signet" => Ok(bitcoin::Network::Signet),
+        "regtest" => Ok(bitcoin::Network::Regtest),
+        "testnet4" => Ok(bitcoin::Network::Testnet4),
+        other => Err(format!(
+            "Unknown network: {other}. Use mainnet, testnet, testnet4, signet, or regtest."
+        )),
     }
 }

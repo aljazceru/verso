@@ -1,22 +1,20 @@
 use crate::state::Screen;
 use dioxus::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[component]
 pub fn LoadingView(
     screen: Signal<Screen>,
-    // Accumulated log messages pushed directly by the scan task.
-    // Reading this signal in the render body means any push triggers a re-render.
     log: Signal<Vec<String>>,
     descriptor: Signal<String>,
+    scan_percent: Signal<f32>,
+    cancel_flag: Signal<Arc<AtomicBool>>,
 ) -> Element {
     let desc = descriptor();
-    let short_desc = if desc.len() > 72 {
-        format!("{}…{}", &desc[..36], &desc[desc.len() - 20..])
-    } else {
-        desc.clone()
-    };
-
+    let short_desc = shorten_descriptor(&desc);
     let lines = log.read();
+    let pct = scan_percent().clamp(0.0, 100.0);
 
     rsx! {
         div { class: "loading-view",
@@ -26,7 +24,20 @@ pub fn LoadingView(
             }
 
             div { class: "scan-progress-bar",
-                div { class: "scan-progress-fill" }
+                div {
+                    class: "scan-progress-fill scan-progress-fill-determinate",
+                    style: "width: {pct}%; animation: none; left: 0;",
+                }
+            }
+            p { class: "form-hint", "{pct:.0}%" }
+
+            button {
+                class: "btn-secondary",
+                onclick: move |_| {
+                    cancel_flag().store(true, Ordering::Relaxed);
+                    screen.set(Screen::Input);
+                },
+                "Cancel"
             }
 
             div {
@@ -52,7 +63,6 @@ pub fn LoadingView(
                     }
                 }
 
-                // Blinking cursor always at the bottom
                 div { class: "log-line",
                     span { class: "log-cursor" }
                 }
@@ -61,7 +71,24 @@ pub fn LoadingView(
     }
 }
 
-/// Split `"[phase] message"` into `("phase", "message")`.
+fn shorten_descriptor(desc: &str) -> String {
+    let chars: Vec<char> = desc.chars().collect();
+    if chars.len() > 72 {
+        let start: String = chars.iter().take(36).collect();
+        let end: String = chars
+            .iter()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{start}…{end}")
+    } else {
+        desc.to_string()
+    }
+}
+
 fn parse_log_line(line: &str) -> (&str, &str) {
     if let Some(rest) = line.strip_prefix('[') {
         if let Some(close) = rest.find(']') {

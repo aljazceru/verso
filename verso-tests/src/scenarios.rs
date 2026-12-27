@@ -426,16 +426,48 @@ pub fn scenario_11_tainted_utxos(h: &RegtestHarness) -> bitcoin::Txid {
 
 // ─── 12. Behavioral Fingerprinting ───────────────────────────────────────────
 
-/// Alice sends 5 round amounts to carol (distinguishable behavioral pattern).
+/// Alice sends 5 distinctive payments: round amounts, three outputs, two inputs.
 pub fn scenario_12_behavioral_fingerprint(h: &RegtestHarness) {
     h.ensure_funds("alice", 3.0);
+    h.ensure_funds("bob", 1.0);
 
-    for i in 1..=5u64 {
-        let dest = h.new_address("carol");
-        // Round amounts: 0.01, 0.02, 0.03, 0.04, 0.05
-        h.send_from("alice", &dest, 0.01 * i as f64);
+    // Give alice several small UTXOs so each send can use two inputs.
+    for _ in 0..10 {
+        let addr = h.new_address("alice");
+        h.send_from("bob", &addr, 0.05);
     }
     h.mine_blocks(1);
+
+    for i in 1..=5u64 {
+        let utxos = h.list_utxos("alice");
+        if utxos.len() < 2 {
+            break;
+        }
+        let inputs: Vec<CreateRawTransactionInput> = utxos
+            .iter()
+            .take(2)
+            .map(|u| CreateRawTransactionInput {
+                txid: u.txid,
+                vout: u.vout,
+                sequence: None,
+            })
+            .collect();
+        let total: Amount = utxos.iter().take(2).map(|u| u.amount).sum();
+        let dest1 = h.new_address("carol");
+        let dest2 = h.new_address("carol");
+        let change = h.new_address("alice");
+        let pay = btc(0.01 * i as f64);
+        let fee = sats(10_000);
+        if total <= pay + pay + fee {
+            break;
+        }
+        let mut outputs = HashMap::new();
+        outputs.insert(dest1.to_string(), pay);
+        outputs.insert(dest2.to_string(), pay);
+        outputs.insert(change.to_string(), total - pay - pay - fee);
+        h.create_and_send("alice", &inputs, &outputs);
+        h.mine_blocks(1);
+    }
 }
 
 // ─── Setup helper ────────────────────────────────────────────────────────────

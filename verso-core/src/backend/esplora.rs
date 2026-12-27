@@ -55,13 +55,15 @@ impl ChainBackend for EsploraBackend {
         // A small stop_gap terminates scanning promptly past the revealed range.
         let stop_gap = self.derivation_limit.max(20) as usize;
 
-        let update = retry_esplora_request(
-            "full_scan",
-            || {
-                let request = wallet.start_full_scan().build();
-                async move { self.client.full_scan(request, stop_gap, 4).await.map_err(|e| e.to_string()) }
-            },
-        )
+        let update = retry_esplora_request("full_scan", || {
+            let request = wallet.start_full_scan().build();
+            async move {
+                self.client
+                    .full_scan(request, stop_gap, 4)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        })
         .await
         .map_err(VersoError::Esplora)?;
 
@@ -81,10 +83,9 @@ impl ChainBackend for EsploraBackend {
     }
 
     async fn get_tx(&self, txid: Txid) -> Result<Option<Transaction>, VersoError> {
-        let response = retry_esplora_request(
-            "get_tx",
-            || async { self.client.get_tx(&txid).await.map_err(|e| e.to_string()) },
-        )
+        let response = retry_esplora_request("get_tx", || async {
+            self.client.get_tx(&txid).await.map_err(|e| e.to_string())
+        })
         .await;
 
         match response {
@@ -125,14 +126,19 @@ fn format_esplora_error_message(message: &str) -> String {
         );
     }
 
-    if message_lower.contains("failed to resolve") || message_lower.contains("name or service not known") {
+    if message_lower.contains("failed to resolve")
+        || message_lower.contains("name or service not known")
+    {
         return format!(
             "DNS resolution failed for {}. Verify the Esplora URL and your network/DNS settings.",
             endpoint
         );
     }
 
-    if message_lower.contains("certificate") || message_lower.contains("x509") || message_lower.contains("tls") {
+    if message_lower.contains("certificate")
+        || message_lower.contains("x509")
+        || message_lower.contains("tls")
+    {
         return format!(
             "TLS handshake failed when contacting {}. Check certificate and HTTPS settings.",
             endpoint

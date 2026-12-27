@@ -3,7 +3,7 @@ use dioxus::prelude::*;
 use verso_core::report::{Finding, Severity};
 
 #[component]
-pub fn FindingCard(finding: Finding) -> Element {
+pub fn FindingCard(finding: Finding, network: String) -> Element {
     let mut expanded = use_signal(|| false);
 
     let sev_class = match finding.severity {
@@ -39,7 +39,7 @@ pub fn FindingCard(finding: Finding) -> Element {
 
             if *expanded.read() {
                 div { class: "card-body",
-                    DetailsPanel { details: finding.details.clone() }
+                    DetailsPanel { details: finding.details.clone(), network: network.clone() }
 
                     if let Some(ref correction) = finding.correction {
                         div { class: "correction-panel",

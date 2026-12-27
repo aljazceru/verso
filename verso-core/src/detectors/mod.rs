@@ -11,6 +11,7 @@ pub mod consolidation;
 pub mod dust;
 pub mod dust_spending;
 pub mod exchange_origin;
+pub mod exposed_pubkey;
 pub mod script_mixing;
 pub mod tainted;
 pub mod utxo_age;
@@ -35,6 +36,7 @@ pub fn all_detectors() -> Vec<Box<dyn Detector>> {
         Box::new(exchange_origin::ExchangeOriginDetector),
         Box::new(tainted::TaintedDetector),
         Box::new(behavioral::BehavioralDetector),
+        Box::new(exposed_pubkey::ExposedPubkeyDetector),
     ]
 }
 

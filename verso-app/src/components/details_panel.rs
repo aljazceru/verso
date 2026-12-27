@@ -3,23 +3,23 @@ use serde_json::to_string as json_stringify;
 use serde_json::Value;
 
 #[component]
-pub fn DetailsPanel(details: Value) -> Element {
+pub fn DetailsPanel(details: Value, network: String) -> Element {
     rsx! {
         div {
             class: "details-panel",
-            {render_value(&details)}
+            {render_value(&details, &network)}
         }
     }
 }
 
-fn render_value(v: &Value) -> Element {
+fn render_value(v: &Value, network: &str) -> Element {
     match v {
         Value::Object(map) => {
             let rows: Vec<Element> = map
                 .iter()
                 .map(|(key, val)| {
                     let key = key.clone();
-                    let val_elem = render_value(val);
+                    let val_elem = render_value(val, network);
                     rsx! {
                         tr {
                             td { class: "detail-key", "{key}" }
@@ -54,7 +54,7 @@ fn render_value(v: &Value) -> Element {
                 let divs: Vec<Element> = arr
                     .iter()
                     .map(|item| {
-                        let inner = render_value(item);
+                        let inner = render_value(item, network);
                         rsx! { div { class: "array-item", {inner} } }
                     })
                     .collect();
@@ -66,13 +66,9 @@ fn render_value(v: &Value) -> Element {
             }
         }
         Value::String(s) => {
-            if let Some((kind, url)) = classify_chain_value(s.as_str()) {
+            if let Some((kind, url)) = classify_chain_value(s.as_str(), network) {
                 let full = s.clone();
-                let display = if s.len() > 36 {
-                    format!("{}…{}", &s[..12], &s[s.len() - 10..])
-                } else {
-                    s.clone()
-                };
+                let display = shorten_ascii_or_chars(s);
                 let js_value = json_stringify(&full).unwrap_or_else(|_| "\"\"".to_string());
                 let copy_js = format!("navigator.clipboard.writeText({js_value});");
                 rsx! {
@@ -82,7 +78,7 @@ fn render_value(v: &Value) -> Element {
                             href: "{url}",
                             target: "_blank",
                             rel: "noopener noreferrer",
-                            title: format!("Open {kind} on mempool.space"),
+                            title: format!("Open {kind} on block explorer"),
                             "{display}"
                         }
                         button {
@@ -111,13 +107,68 @@ fn render_value(v: &Value) -> Element {
     }
 }
 
-fn classify_chain_value(value: &str) -> Option<(&'static str, String)> {
+fn explorer_base(network: &str, value: &str) -> Option<&'static str> {
+    match network {
+        "mainnet" | "bitcoin" => Some("https://mempool.space"),
+        "testnet" | "testnet3" => Some("https://mempool.space/testnet"),
+        "testnet4" => Some("https://mempool.space/testnet4"),
+        "signet" => Some("https://mempool.space/signet"),
+        "regtest" => None,
+        _ => {
+            if value.starts_with("bcrt1") || value.starts_with("tb1") {
+                None
+            } else {
+                Some("https://mempool.space")
+            }
+        }
+    }
+}
+
+fn classify_chain_value(value: &str, network: &str) -> Option<(&'static str, String)> {
+    if network == "regtest" {
+        return None;
+    }
+    let base = explorer_base(network, value)?;
     if is_txid(value) {
-        Some(("transaction", format!("https://mempool.space/tx/{value}")))
+        Some(("transaction", format!("{base}/tx/{value}")))
     } else if is_address(value) {
-        Some(("address", format!("https://mempool.space/address/{value}")))
+        // Never send testnet/signet/regtest addresses to the mainnet explorer.
+        if (value.starts_with("tb1")
+            || value.starts_with("bcrt1")
+            || value.starts_with('m')
+            || value.starts_with('n')
+            || value.starts_with('2'))
+            && (network == "mainnet" || network == "bitcoin")
+        {
+            return None;
+        }
+        if (value.starts_with("bc1") || value.starts_with('1') || value.starts_with('3'))
+            && network != "mainnet"
+            && network != "bitcoin"
+        {
+            return None;
+        }
+        Some(("address", format!("{base}/address/{value}")))
     } else {
         None
+    }
+}
+
+fn shorten_ascii_or_chars(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() > 36 {
+        let start: String = chars.iter().take(12).collect();
+        let end: String = chars
+            .iter()
+            .rev()
+            .take(10)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{start}…{end}")
+    } else {
+        s.to_string()
     }
 }
 

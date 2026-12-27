@@ -157,11 +157,12 @@ impl Detector for BehavioralDetector {
             }
         }
 
-        // 2. Uniform output count: >80% of sends have same output count
+        // 2. Uniform output count: >80% of sends share a count, excluding the
+        //    ubiquitous 2-output payment+change shape used by modern wallets.
         if !output_counts.is_empty() {
             let mode = most_common_value(&output_counts);
             let same_count = output_counts.iter().filter(|&&c| c == mode).count();
-            if same_count as f64 / output_counts.len() as f64 > 0.80 {
+            if same_count as f64 / output_counts.len() as f64 > 0.80 && mode != 2 {
                 patterns.push("uniform_output_count".to_string());
             }
         }
@@ -182,23 +183,12 @@ impl Detector for BehavioralDetector {
             }
         }
 
-        // 5. RBF consistency: 100% consistently enable or 100% consistently disable RBF
-        if n_sends > 0 {
-            let all_rbf = rbf_enabled_txs == n_sends;
-            let no_rbf = rbf_enabled_txs == 0;
-            if all_rbf || no_rbf {
-                patterns.push("rbf_consistency".to_string());
-            }
-        }
+        // 5. RBF consistency is a modern wallet default (almost always on, or
+        //    historically always off). Do not treat it as a fingerprint by itself.
+        let _ = rbf_enabled_txs;
 
-        // 6. Locktime pattern: ALL sends use non-zero locktime OR ALL sends use zero locktime
-        if n_sends > 0 {
-            let locktime_pattern_fires =
-                nonzero_locktime_count == n_sends || nonzero_locktime_count == 0;
-            if locktime_pattern_fires {
-                patterns.push("locktime_pattern".to_string());
-            }
-        }
+        // 6. Consistent locktime (anti-fee-snipe or zero) is likewise a default.
+        let _ = nonzero_locktime_count;
 
         // 7. Low fee rate variance: CV < 0.15
         if fee_rates.len() >= 3 {
@@ -287,24 +277,12 @@ mod tests {
     };
 
     use super::*;
-    use crate::config::{BackendConfig, ScanConfig};
+    use crate::config::ScanConfig;
     use crate::graph::MockGraphBuilder;
     use crate::report::FindingType;
 
     fn test_config() -> ScanConfig {
-        ScanConfig {
-            descriptors: vec![],
-            network: Network::Regtest,
-            backend: BackendConfig::Esplora {
-                url: "http://localhost".to_string(),
-            },
-            known_risky_txids: None,
-            known_exchange_txids: None,
-            derivation_limit: 1000,
-            data_dir: None,
-            ephemeral: true,
-            progress_tx: None,
-        }
+        ScanConfig::unit_test()
     }
 
     fn make_txid(n: u8) -> Txid {
@@ -456,20 +434,44 @@ mod tests {
         let config = test_config();
         let findings = BehavioralDetector.detect(&graph, &config);
 
-        // With 5 sends:
-        // - All payments 100_000 (100% round) → round_amounts ✓
-        // - All have 2 outputs → uniform_output_count ✓
-        // - All RBF disabled → rbf_consistency ✓
-        // That's 3 features → should trigger
+        // Round amounts alone, plus default 2-output / consistent RBF / locktime,
+        // must not fingerprint an ordinary wallet.
+        assert!(
+            findings.is_empty(),
+            "ordinary default wallet behaviour must not trigger, got {:?}",
+            findings
+        );
+    }
+
+    #[test]
+    fn test_distinctive_patterns_still_trigger() {
+        let our_addr = p2tr_addr();
+        let ext_addr = p2tr_addr();
+        let recv = make_txid(1);
+
+        // 4 sends, each with 3 outputs (unusual uniform count) and round payments.
+        let mut builder = MockGraphBuilder::new()
+            .with_address(our_addr.clone())
+            .with_receive_tx(recv, our_addr.clone(), 3_000_000);
+
+        for i in 2u8..6 {
+            builder = builder.with_spend_tx(
+                make_txid(i),
+                vec![(recv, 0, 500_000), (recv, 0, 500_000)],
+                vec![
+                    (ext_addr.clone(), 100_000, false),
+                    (ext_addr.clone(), 100_000, false),
+                    (ext_addr.clone(), 100_000, false),
+                ],
+            );
+        }
+
+        let graph = builder.build();
+        let findings = BehavioralDetector.detect(&graph, &test_config());
         assert!(
             !findings.is_empty(),
-            "Should detect behavioral fingerprint with 3+ patterns"
+            "distinctive round amounts + uniform 3-output + uniform multi-input should trigger"
         );
-        let f = &findings[0];
-        assert_eq!(f.finding_type, FindingType::BehavioralFingerprint);
-        let patterns = f.details["patterns"].as_array().unwrap();
-        assert!(patterns.len() >= 3, "Should have at least 3 patterns");
-        let send_count = f.details["send_tx_count"].as_u64().unwrap();
-        assert_eq!(send_count, 5);
+        assert_eq!(findings[0].finding_type, FindingType::BehavioralFingerprint);
     }
 }

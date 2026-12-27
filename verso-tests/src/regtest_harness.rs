@@ -263,6 +263,40 @@ impl RegtestHarness {
         vec![external.unwrap(), internal.unwrap()]
     }
 
+    /// Return wpkh and tr descriptor pairs so multi-script wallets can be scanned.
+    pub fn get_all_script_descriptors(&self, wallet_name: &str) -> Vec<String> {
+        let result = self
+            .wallet_client(wallet_name)
+            .call::<serde_json::Value>("listdescriptors", &[serde_json::json!(false)])
+            .unwrap();
+        let descs = result["descriptors"].as_array().unwrap();
+        let mut out = Vec::new();
+        for prefix in ["wpkh(", "tr("] {
+            let mut external: Option<String> = None;
+            let mut internal: Option<String> = None;
+            for entry in descs {
+                let desc_str = entry["desc"].as_str().unwrap_or("").to_string();
+                let is_internal = entry["internal"].as_bool().unwrap_or(false);
+                if desc_str.starts_with(prefix) {
+                    if is_internal && internal.is_none() {
+                        internal = Some(desc_str);
+                    } else if !is_internal && external.is_none() {
+                        external = Some(desc_str);
+                    }
+                }
+            }
+            if let (Some(e), Some(i)) = (external, internal) {
+                out.push(e);
+                out.push(i);
+            }
+        }
+        if out.is_empty() {
+            self.get_descriptors(wallet_name)
+        } else {
+            out
+        }
+    }
+
     // ─── Scan ────────────────────────────────────────────────────────────────
 
     /// Scan `wallet_name` using verso_core and return the Report.
@@ -281,12 +315,15 @@ impl RegtestHarness {
                 url: self.bitcoind.rpc_url(),
                 auth: BitcoindAuth::Cookie(self.cookie.clone()),
             },
-            known_risky_txids: None,
-            known_exchange_txids: None,
             derivation_limit: 1000,
             data_dir: None,
             ephemeral: true,
             progress_tx: None,
+            // Keep regtest fixtures able to exercise age heuristics with short chains.
+            utxo_age_spread_blocks: 10,
+            utxo_dormant_blocks: 100,
+            allow_public_esplora: true,
+            ..ScanConfig::defaults()
         }
     }
 }
