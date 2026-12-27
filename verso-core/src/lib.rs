@@ -4,7 +4,7 @@ pub mod detectors;
 pub mod error;
 pub mod graph;
 pub mod report;
-pub(crate) mod scanner;
+pub mod scanner;
 pub mod storage;
 
 pub use backend::ChainBackend;
@@ -15,6 +15,7 @@ pub use graph::{
     ScriptType, WalletGraph,
 };
 pub use report::Report;
+pub use scanner::Scanner;
 pub use storage::{clear_cache, default_data_dir};
 
 use crate::backend::{BitcoindBackend, EsploraBackend};
@@ -23,7 +24,6 @@ use crate::graph::WalletGraph as WG;
 use crate::report::{
     sort_by_severity, warning, Finding, FindingCategory, FindingType, Severity, Stats, Summary,
 };
-use crate::scanner::Scanner;
 
 pub async fn scan(config: ScanConfig) -> Result<Report, VersoError> {
     // Progress helper closure
@@ -166,10 +166,12 @@ pub async fn scan(config: ScanConfig) -> Result<Report, VersoError> {
     sort_by_severity(&mut findings);
     sort_by_severity(&mut warnings);
 
+    let utxos = graph.utxos();
     let stats = Stats {
         transactions_analyzed: graph.our_txids().len(),
         addresses_derived: graph.our_addresses().len(),
-        total_utxos: graph.utxos().len(),
+        total_utxos: utxos.len(),
+        total_balance_sats: utxos.iter().map(|u| u.value_sats).sum(),
     };
 
     let summary = Summary::from_findings(&findings, &warnings);
@@ -297,6 +299,7 @@ mod tests {
             transactions_analyzed: 0,
             addresses_derived: 0,
             total_utxos: 0,
+            total_balance_sats: 0,
         };
 
         let summary = Summary::from_findings(&findings, &warnings);

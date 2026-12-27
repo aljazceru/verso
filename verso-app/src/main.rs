@@ -21,8 +21,13 @@ fn main() {
         dioxus::LaunchBuilder::desktop()
             .with_cfg(
                 dioxus_desktop::Config::new()
-                    .with_background_color((11, 12, 25, 255))
-                    .with_custom_head(APP_HEAD.to_string()),
+                    .with_background_color((12, 13, 18, 255))
+                    .with_custom_head(APP_HEAD.to_string())
+                    .with_window(
+                        dioxus_desktop::WindowBuilder::new()
+                            .with_title("Verso")
+                            .with_inner_size(dioxus_desktop::LogicalSize::new(1120.0, 820.0)),
+                    ),
             )
             .launch(app);
     }
@@ -38,6 +43,7 @@ fn app() -> Element {
     // No use_effect middleman, so no message is ever dropped.
     let log: Signal<Vec<String>> = use_signal(Vec::new);
     let scan_percent = use_signal(|| 0.0f32);
+    let scan_phase = use_signal(|| "init".to_string());
     let cancel_flag = use_signal(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let scan_network = use_signal(|| "mainnet".to_string());
     let mut dark_mode = use_signal(|| true);
@@ -66,8 +72,8 @@ fn app() -> Element {
 
             header { class: "app-header",
                 div { class: "app-logo",
-                    "₿ VERSO"
-                    span { "Bitcoin Privacy Auditor" }
+                    "VERSO"
+                    span { "Bitcoin privacy auditor" }
                 }
                 div { class: "header-right",
                     div { class: "header-status",
@@ -88,12 +94,12 @@ fn app() -> Element {
                     state::Screen::Input => rsx! {
                         screens::input::InputView {
                             screen, descriptor, report, scan_error, log, rpc_test_status,
-                            scan_percent, cancel_flag, scan_network,
+                            scan_percent, scan_phase, cancel_flag, scan_network,
                         }
                     },
                     state::Screen::Loading => rsx! {
                         screens::loading::LoadingView {
-                            screen, log, descriptor, scan_percent, cancel_flag,
+                            screen, log, descriptor, scan_percent, scan_phase, cancel_flag,
                         }
                     },
                     state::Screen::Report => rsx! {

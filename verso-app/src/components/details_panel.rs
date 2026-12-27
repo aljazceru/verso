@@ -1,5 +1,5 @@
+use crate::components::CopyButton;
 use dioxus::prelude::*;
-use serde_json::to_string as json_stringify;
 use serde_json::Value;
 
 #[component]
@@ -42,7 +42,8 @@ fn render_value(v: &Value, network: &str) -> Element {
                     .iter()
                     .map(|item| {
                         let s = item.as_str().unwrap_or_default().to_string();
-                        rsx! { li { "{s}" } }
+                        let inner = render_string(&s, network);
+                        rsx! { li { {inner} } }
                     })
                     .collect();
                 rsx! {
@@ -55,7 +56,7 @@ fn render_value(v: &Value, network: &str) -> Element {
                     .iter()
                     .map(|item| {
                         let inner = render_value(item, network);
-                        rsx! { div { class: "array-item", {inner} } }
+                        rsx! { div { class: "array-item quantum-output", {inner} } }
                     })
                     .collect();
                 rsx! {
@@ -65,39 +66,10 @@ fn render_value(v: &Value, network: &str) -> Element {
                 }
             }
         }
-        Value::String(s) => {
-            if let Some((kind, url)) = classify_chain_value(s.as_str(), network) {
-                let full = s.clone();
-                let display = shorten_ascii_or_chars(s);
-                let js_value = json_stringify(&full).unwrap_or_else(|_| "\"\"".to_string());
-                let copy_js = format!("navigator.clipboard.writeText({js_value});");
-                rsx! {
-                    span { class: "chain-value-row",
-                        a {
-                            class: "chain-link",
-                            href: "{url}",
-                            target: "_blank",
-                            rel: "noopener noreferrer",
-                            title: format!("Open {kind} on block explorer"),
-                            "{display}"
-                        }
-                        button {
-                            class: "copy-btn",
-                            onclick: move |_| {
-                                let _ = dioxus::document::eval(&copy_js);
-                            },
-                            "Copy"
-                        }
-                    }
-                }
-            } else {
-                let s = s.clone();
-                rsx! { span { "{s}" } }
-            }
-        }
+        Value::String(s) => render_string(s, network),
         Value::Number(n) => {
             let n = n.to_string();
-            rsx! { span { "{n}" } }
+            rsx! { span { class: "mono", "{n}" } }
         }
         Value::Bool(b) => {
             let b = b.to_string();
@@ -105,6 +77,41 @@ fn render_value(v: &Value, network: &str) -> Element {
         }
         Value::Null => rsx! { span { class: "null", "null" } },
     }
+}
+
+fn render_string(s: &str, network: &str) -> Element {
+    let full = s.to_string();
+    if let Some((kind, url)) = classify_chain_value(s, network) {
+        let display = shorten_ascii_or_chars(s);
+        rsx! {
+            span { class: "chain-value-row",
+                a {
+                    class: "chain-link",
+                    href: "{url}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    title: format!("Open {kind} on a user-clicked explorer link"),
+                    "{display}"
+                }
+                CopyButton { value: full }
+            }
+        }
+    } else if looks_copyable(s) {
+        let display = s.to_string();
+        rsx! {
+            span { class: "chain-value-row",
+                span { class: "mono", "{display}" }
+                CopyButton { value: full }
+            }
+        }
+    } else {
+        let display = s.to_string();
+        rsx! { span { "{display}" } }
+    }
+}
+
+fn looks_copyable(value: &str) -> bool {
+    is_txid(value) || is_address(value) || value.len() > 40
 }
 
 fn explorer_base(network: &str, value: &str) -> Option<&'static str> {
@@ -125,6 +132,7 @@ fn explorer_base(network: &str, value: &str) -> Option<&'static str> {
 }
 
 fn classify_chain_value(value: &str, network: &str) -> Option<(&'static str, String)> {
+    // Explorer links are never opened automatically. Regtest stays local.
     if network == "regtest" {
         return None;
     }
@@ -132,7 +140,6 @@ fn classify_chain_value(value: &str, network: &str) -> Option<(&'static str, Str
     if is_txid(value) {
         Some(("transaction", format!("{base}/tx/{value}")))
     } else if is_address(value) {
-        // Never send testnet/signet/regtest addresses to the mainnet explorer.
         if (value.starts_with("tb1")
             || value.starts_with("bcrt1")
             || value.starts_with('m')
@@ -185,8 +192,7 @@ fn is_base58_address(value: &str) -> bool {
     if !(26..=50).contains(&len) {
         return false;
     }
-    let mut chars = value.chars();
-    match chars.next() {
+    match value.chars().next() {
         Some('1' | '3' | '2' | 'm' | 'n' | 'M' | 'N') => {}
         _ => return false,
     }

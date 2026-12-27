@@ -13,6 +13,8 @@ pub struct Stats {
     pub transactions_analyzed: usize,
     pub addresses_derived: usize,
     pub total_utxos: usize,
+    #[serde(default)]
+    pub total_balance_sats: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,9 +148,11 @@ mod tests {
             transactions_analyzed: 1,
             addresses_derived: 2,
             total_utxos: 3,
+            total_balance_sats: 42,
         };
         let json = serde_json::to_value(&stats).unwrap();
         assert_eq!(json["total_utxos"], 3);
+        assert_eq!(json["total_balance_sats"], 42);
     }
 
     #[test]
