@@ -171,13 +171,6 @@ fn is_tainted_ancestry(
                 }
             }
         }
-        // Also consider cached ancestors from the graph helper.
-        for ancestor in graph.ancestors(txid) {
-            let atxid = ancestor.compute_txid();
-            if risky.contains(&atxid) {
-                return true;
-            }
-        }
     }
     false
 }
@@ -397,6 +390,48 @@ mod tests {
                 .iter()
                 .any(|f| f.finding_type == FindingType::TaintedUtxoMerge),
             "2-hop ancestry of a risky txid must count as tainted, got {:?}",
+            findings
+        );
+    }
+
+    #[test]
+    fn test_ancestry_depth_stops_before_deep_taint() {
+        let our_addr = p2tr_addr();
+        let hop_addr = p2tr_addr();
+        let clean_addr = p2tr_addr();
+        let out_addr = p2tr_addr();
+
+        let risky_source = make_txid(1);
+        let hop = make_txid(2);
+        let clean_source = make_txid(3);
+        let merge_txid = make_txid(4);
+
+        let graph = MockGraphBuilder::new()
+            .with_address(our_addr.clone())
+            .with_address(hop_addr.clone())
+            .with_address(clean_addr.clone())
+            .with_receive_tx(risky_source, hop_addr.clone(), 100_000)
+            .with_spend_tx(
+                hop,
+                vec![(risky_source, 0, 100_000)],
+                vec![(our_addr.clone(), 99_000, false)],
+            )
+            .with_receive_tx(clean_source, clean_addr.clone(), 100_000)
+            .with_spend_tx(
+                merge_txid,
+                vec![(hop, 0, 99_000), (clean_source, 0, 100_000)],
+                vec![(out_addr.clone(), 194_000, false)],
+            )
+            .build();
+
+        let mut config = config_with_risky(vec![risky_source]);
+        config.ancestry_depth = 0;
+        let findings = TaintedDetector.detect(&graph, &config);
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.finding_type != FindingType::TaintedUtxoMerge),
+            "ancestry_depth=0 must not treat a 2-hop parent as tainted, got {:?}",
             findings
         );
     }

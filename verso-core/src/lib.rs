@@ -184,18 +184,10 @@ pub async fn scan(config: ScanConfig) -> Result<Report, VersoError> {
     })
 }
 
-fn derivation_limit_reached(graph: &dyn crate::graph::GraphView, limit: u32) -> bool {
+fn derivation_limit_reached(graph: &crate::graph::WalletGraph, limit: u32) -> bool {
     if limit == 0 {
         return false;
     }
-    // If the wallet revealed `limit` addresses (indices 0..limit-1) and the last
-    // revealed address appears in history, later activity may have been missed.
-    let addrs = graph.our_addresses();
-    if addrs.len() < (limit as usize) * 2 {
-        return false;
-    }
-    let last_ext = &addrs[limit as usize - 1];
-    let last_int = addrs.last();
     let used = |addr: &bitcoin::Address| {
         graph.our_txids().iter().any(|txid| {
             graph
@@ -208,7 +200,27 @@ fn derivation_limit_reached(graph: &dyn crate::graph::GraphView, limit: u32) -> 
                     .any(|i| i.address.as_ref() == Some(addr))
         })
     };
-    used(last_ext) || last_int.map(used).unwrap_or(false)
+    derivation_limit_reached_for_groups(&graph.keychain_groups(), limit, used)
+}
+
+fn derivation_limit_reached_for_groups(
+    groups: &[(Vec<bitcoin::Address>, Vec<bitcoin::Address>)],
+    limit: u32,
+    used: impl Fn(&bitcoin::Address) -> bool,
+) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let idx = limit as usize - 1;
+    for (external, internal) in groups {
+        if external.len() > idx && used(&external[idx]) {
+            return true;
+        }
+        if internal.len() > idx && used(&internal[idx]) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -309,5 +321,34 @@ mod tests {
         assert_eq!(summary.warnings, 0);
         assert_eq!(stats.transactions_analyzed, 0);
         assert_eq!(stats.addresses_derived, 0);
+    }
+
+    #[test]
+    fn test_derivation_limit_checks_each_pair_and_keychain() {
+        use bitcoin::{
+            key::{Secp256k1, UntweakedKeypair},
+            secp256k1::rand,
+            Address, Network, XOnlyPublicKey,
+        };
+
+        let addr = || {
+            let secp = Secp256k1::new();
+            let kp = UntweakedKeypair::new(&secp, &mut rand::thread_rng());
+            let (xonly, _) = XOnlyPublicKey::from_keypair(&kp);
+            Address::p2tr(&secp, xonly, None, Network::Regtest)
+        };
+
+        let first_ext = vec![addr(), addr()];
+        let first_int = vec![addr(), addr()];
+        let second_ext = vec![addr(), addr()];
+        let second_int = vec![addr(), addr()];
+        let hit = second_int[1].clone();
+
+        let groups = vec![(first_ext, first_int), (second_ext, second_int)];
+        let reached = derivation_limit_reached_for_groups(&groups, 2, |a| *a == hit);
+        assert!(
+            reached,
+            "a used last internal address on the second descriptor pair must trip the limit"
+        );
     }
 }

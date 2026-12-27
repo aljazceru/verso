@@ -43,8 +43,9 @@ pub fn FindingCard(finding: Finding, network: String) -> Element {
                 div { class: "card-body",
                     if is_quantum {
                         QuantumDetails { details: finding.details.clone() }
+                    } else {
+                        DetailsPanel { details: finding.details.clone(), network: network.clone() }
                     }
-                    DetailsPanel { details: finding.details.clone(), network: network.clone() }
                     if let Some(ref correction) = finding.correction {
                         div { class: "correction-panel",
                             p { class: "correction-label", "Remediation" }

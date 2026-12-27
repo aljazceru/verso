@@ -34,6 +34,7 @@ pub fn InputView(
     scan_percent: Signal<f32>,
     scan_phase: Signal<String>,
     cancel_flag: Signal<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    scan_id: Signal<u64>,
     scan_network: Signal<String>,
 ) -> Element {
     let mut network = use_signal(|| "mainnet".to_string());
@@ -53,11 +54,13 @@ pub fn InputView(
     let mut rpc_test_status = rpc_test_status;
     let mut scan_percent = scan_percent;
     let mut scan_phase = scan_phase;
-    let cancel_flag = cancel_flag;
+    let mut cancel_flag = cancel_flag;
+    let mut scan_id = scan_id;
     let mut scan_network = scan_network;
 
     let validation = validate_descriptor_input(&descriptor(), &network());
-    let can_submit = validation.ok && !descriptor().trim().is_empty();
+    let txid_error = txid_list_error(&known_risky()).or_else(|| txid_list_error(&known_exchange()));
+    let can_submit = validation.ok && txid_error.is_none() && !descriptor().trim().is_empty();
 
     let on_submit = move |_| {
         let desc_val = descriptor();
@@ -137,37 +140,38 @@ pub fn InputView(
             BackendConfig::Esplora { url }
         };
 
-        let parse_csv = |s: String| -> Option<std::collections::HashSet<bitcoin::Txid>> {
-            let mut set = std::collections::HashSet::new();
-            for part in s.split(',') {
-                let t = part.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                if let Ok(txid) = t.parse() {
-                    set.insert(txid);
-                }
+        let known_risky_txids = match parse_txid_csv(&known_risky()) {
+            Ok(v) => v,
+            Err(msg) => {
+                scan_error.set(Some(msg));
+                screen.set(Screen::Error);
+                return;
             }
-            if set.is_empty() {
-                None
-            } else {
-                Some(set)
+        };
+        let known_exchange_txids = match parse_txid_csv(&known_exchange()) {
+            Ok(v) => v,
+            Err(msg) => {
+                scan_error.set(Some(msg));
+                screen.set(Screen::Error);
+                return;
             }
         };
 
         let persist = persist_cache();
-        cancel_flag().store(false, std::sync::atomic::Ordering::Relaxed);
+        let next_id = scan_id().saturating_add(1);
+        scan_id.set(next_id);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        cancel_flag.set(cancel.clone());
         scan_percent.set(0.0);
         scan_phase.set("init".into());
-        let cancel = cancel_flag();
         let public_ok = backend_mode() == "public" || allow_public_esplora();
 
         let config = ScanConfig {
             descriptors: descs.clone(),
             network: network_parsed,
             backend,
-            known_risky_txids: parse_csv(known_risky()),
-            known_exchange_txids: parse_csv(known_exchange()),
+            known_risky_txids,
+            known_exchange_txids,
             derivation_limit: derivation_limit().parse().unwrap_or(1000),
             ancestry_depth: ancestry_depth().parse().unwrap_or(6),
             data_dir: persist.then(verso_core::default_data_dir),
@@ -228,16 +232,28 @@ pub fn InputView(
                 push_log_line(&mut lines, format!("[{}] {}", p.phase, p.message));
             }
 
+            if scan_id() != next_id {
+                return;
+            }
             match scan_task.await {
                 Ok(Ok(r)) => {
+                    if scan_id() != next_id {
+                        return;
+                    }
                     report_s.set(Some(r));
                     screen_s.set(Screen::Report);
                 }
                 Ok(Err(e)) => {
+                    if scan_id() != next_id || e.to_string().contains("scan cancelled") {
+                        return;
+                    }
                     error_s.set(Some(e.to_string()));
                     screen_s.set(Screen::Error);
                 }
                 Err(join_err) => {
+                    if scan_id() != next_id {
+                        return;
+                    }
                     error_s.set(Some(format!("Scan task failed: {join_err}")));
                     screen_s.set(Screen::Error);
                 }
@@ -416,6 +432,9 @@ pub fn InputView(
                         label { class: "form-label", "Known exchange txids" }
                         input { class: "form-input", placeholder: "comma-separated txids", value: known_exchange(), oninput: move |e| known_exchange.set(e.value()) }
                     }
+                    if let Some(err) = txid_error.clone() {
+                        p { class: "inline-error", "{err}" }
+                    }
                     div { class: "form-row",
                         div { class: "form-field",
                             label { class: "form-label", "Derivation limit" }
@@ -447,6 +466,10 @@ pub fn InputView(
                             "Clear cache"
                         }
                     }
+                }
+
+                if let Some(status) = rpc_test_status() {
+                    p { class: "form-hint", "{status}" }
                 }
 
                 button {
@@ -553,6 +576,33 @@ fn detect_script_type(desc: &str) -> String {
         "P2WSH".into()
     } else {
         "descriptor".into()
+    }
+}
+
+fn txid_list_error(raw: &str) -> Option<String> {
+    parse_txid_csv(raw).err()
+}
+
+fn parse_txid_csv(raw: &str) -> Result<Option<std::collections::HashSet<bitcoin::Txid>>, String> {
+    let mut set = std::collections::HashSet::new();
+    for part in raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        match t.parse::<bitcoin::Txid>() {
+            Ok(txid) => {
+                set.insert(txid);
+            }
+            Err(_) => {
+                return Err(format!("Malformed txid '{t}'. Use 64 hex characters."));
+            }
+        }
+    }
+    if set.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(set))
     }
 }
 

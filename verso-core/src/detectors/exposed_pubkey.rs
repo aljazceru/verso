@@ -97,10 +97,6 @@ impl Detector for ExposedPubkeyDetector {
                     .as_ref()
                     .map(|a| graph.script_type(a))
                     .unwrap_or_else(|| script_type_from_script(&inp.script));
-                if !is_hashed_pubkey_type(&st) && st != ScriptType::P2tr {
-                    // P2PK / bare multisig are always exposed; if fully spent they
-                    // are historical only.
-                }
                 let addr_str = inp
                     .address
                     .as_ref()
@@ -223,17 +219,6 @@ fn current_exposure_reason(
     }
 }
 
-fn is_hashed_pubkey_type(st: &ScriptType) -> bool {
-    matches!(
-        st,
-        ScriptType::P2pkh
-            | ScriptType::P2wpkh
-            | ScriptType::P2sh
-            | ScriptType::P2shP2wpkh
-            | ScriptType::P2wsh
-    )
-}
-
 fn historical_reason(st: &ScriptType) -> String {
     match st {
         ScriptType::P2tr => "Taproot output key was visible on-chain".to_string(),
@@ -354,6 +339,133 @@ mod tests {
         assert_eq!(
             current.details["total_sats_at_risk"].as_u64().unwrap(),
             120_000
+        );
+    }
+
+    fn compressed_pk() -> bitcoin::CompressedPublicKey {
+        let secp = Secp256k1::new();
+        let kp = UntweakedKeypair::new(&secp, &mut rand::thread_rng());
+        CompressedPublicKey(kp.public_key())
+    }
+
+    #[test]
+    fn test_p2pk_and_bare_multisig_utxos_are_flagged() {
+        let pk = compressed_pk();
+        let p2pk = bitcoin::ScriptBuf::new_p2pk(&pk.0.into());
+        let pk2 = compressed_pk();
+        let multisig = bitcoin::blockdata::script::Builder::new()
+            .push_int(1)
+            .push_key(&bitcoin::PublicKey::from(pk))
+            .push_key(&bitcoin::PublicKey::from(pk2))
+            .push_int(2)
+            .push_opcode(bitcoin::opcodes::all::OP_CHECKMULTISIG)
+            .into_script();
+        let t1 = make_txid(11);
+        let t2 = make_txid(12);
+
+        let graph = MockGraphBuilder::new()
+            .with_script_receive_tx(t1, p2pk.clone(), 40_000)
+            .with_script_utxo(t1, 0, p2pk, 40_000, 2)
+            .with_script_receive_tx(t2, multisig.clone(), 50_000)
+            .with_script_utxo(t2, 0, multisig, 50_000, 2)
+            .build();
+
+        let findings = ExposedPubkeyDetector.detect(&graph, &ScanConfig::unit_test());
+        let current = findings
+            .iter()
+            .find(|f| f.finding_type == FindingType::ExposedPubkey)
+            .expect("P2PK and bare multisig must be flagged");
+        assert_eq!(
+            current.details["total_sats_at_risk"].as_u64().unwrap(),
+            90_000
+        );
+    }
+
+    #[test]
+    fn test_p2wsh_and_p2sh_p2wpkh_reuse_after_spend() {
+        let pk = compressed_pk();
+        let witness_script = bitcoin::ScriptBuf::new_p2wpkh(&pk.wpubkey_hash());
+        let p2wsh = Address::p2wsh(&witness_script, Network::Regtest);
+        let p2sh = Address::p2shwpkh(&pk, Network::Regtest);
+        let dest = p2wpkh_addr();
+
+        for addr in [p2wsh, p2sh] {
+            let recv1 = make_txid(21);
+            let spend = make_txid(22);
+            let recv2 = make_txid(23);
+            let graph = MockGraphBuilder::new()
+                .with_address(addr.clone())
+                .with_receive_tx(recv1, addr.clone(), 80_000)
+                .with_spend_tx(
+                    spend,
+                    vec![(recv1, 0, 80_000)],
+                    vec![(dest.clone(), 70_000, false)],
+                )
+                .with_receive_tx(recv2, addr.clone(), 25_000)
+                .with_utxo(recv2, 0, addr.clone(), 25_000, 2)
+                .build();
+            let findings = ExposedPubkeyDetector.detect(&graph, &ScanConfig::unit_test());
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.finding_type == FindingType::ExposedPubkey),
+                "reused {} after spend must be flagged",
+                addr
+            );
+        }
+    }
+
+    #[test]
+    fn test_spent_p2tr_is_historical_only() {
+        let addr = p2tr_addr();
+        let dest = p2wpkh_addr();
+        let recv = make_txid(31);
+        let spend = make_txid(32);
+        let graph = MockGraphBuilder::new()
+            .with_address(addr.clone())
+            .with_receive_tx(recv, addr.clone(), 90_000)
+            .with_spend_tx(spend, vec![(recv, 0, 90_000)], vec![(dest, 80_000, false)])
+            .build();
+        let findings = ExposedPubkeyDetector.detect(&graph, &ScanConfig::unit_test());
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.finding_type != FindingType::ExposedPubkey),
+            "fully spent Taproot must not be currently at risk"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.finding_type == FindingType::HistoricalExposedPubkey),
+            "spent Taproot should appear as historical exposure"
+        );
+    }
+
+    #[test]
+    fn test_second_descriptor_pair_exposed_address() {
+        let first = p2wpkh_addr();
+        let second = p2wpkh_addr();
+        let dest = p2wpkh_addr();
+        let recv1 = make_txid(41);
+        let spend = make_txid(42);
+        let recv2 = make_txid(43);
+        let graph = MockGraphBuilder::new()
+            .with_address(first.clone())
+            .with_address(second.clone())
+            .with_receive_tx(make_txid(40), first, 10_000)
+            .with_receive_tx(recv1, second.clone(), 80_000)
+            .with_spend_tx(spend, vec![(recv1, 0, 80_000)], vec![(dest, 70_000, false)])
+            .with_receive_tx(recv2, second.clone(), 30_000)
+            .with_utxo(recv2, 0, second, 30_000, 2)
+            .build();
+        let findings = ExposedPubkeyDetector.detect(&graph, &ScanConfig::unit_test());
+        let current = findings
+            .iter()
+            .find(|f| f.finding_type == FindingType::ExposedPubkey)
+            .expect("exposed address on the second pair must be flagged");
+        assert_eq!(
+            current.details["total_sats_at_risk"].as_u64().unwrap(),
+            30_000
         );
     }
 }

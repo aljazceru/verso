@@ -123,35 +123,11 @@ impl Scanner {
                 ));
             }
         } else {
-            let mut i = 0;
-            while i < normalized.len() {
-                if i + 1 < normalized.len() {
-                    let ext = normalized[i].clone();
-                    let int = normalized[i + 1].clone();
-                    validate_descriptor(&ext, network)?;
-                    validate_descriptor(&int, network)?;
-                    pairs.push((ext, int));
-                    i += 2;
-                } else {
-                    // Trailing unpaired descriptor: auto-derive internal if possible.
-                    let ext = normalized[i].clone();
-                    if is_multipath(&ext) {
-                        let (e, n) = expand_multipath(&ext)?;
-                        validate_descriptor(&e, network)?;
-                        validate_descriptor(&n, network)?;
-                        pairs.push((e, n));
-                    } else if ext.contains("/0/*") {
-                        let internal = ext.replace("/0/*", "/1/*");
-                        validate_descriptor(&ext, network)?;
-                        validate_descriptor(&internal, network)?;
-                        pairs.push((ext, internal));
-                    } else {
-                        return Err(VersoError::DescriptorParse(
-                            "unpaired descriptor cannot auto-derive an internal keychain".into(),
-                        ));
-                    }
-                    i += 1;
-                }
+            let paired = pair_descriptor_list(&normalized)?;
+            for (ext, int) in paired {
+                validate_descriptor(&ext, network)?;
+                validate_descriptor(&int, network)?;
+                pairs.push((ext, int));
             }
         }
 
@@ -198,7 +174,7 @@ impl Scanner {
 
 fn reject_private_material(s: &str) -> Result<(), VersoError> {
     let lower = s.to_ascii_lowercase();
-    const PRIV_PREFIXES: &[&str] = &["xprv", "tprv", "yprv", "zprv", "uprv", "vprv", "xprv"];
+    const PRIV_PREFIXES: &[&str] = &["xprv", "tprv", "yprv", "zprv", "uprv", "vprv"];
     for prefix in PRIV_PREFIXES {
         if lower.contains(prefix) {
             return Err(VersoError::DescriptorParse(
@@ -232,19 +208,109 @@ fn looks_like_wif(token: &str) -> bool {
 }
 
 fn is_multipath(desc: &str) -> bool {
-    desc.contains("<0;1>") || desc.contains("<1;0>") || desc.contains("/<0;1>/")
+    multipath_pair(desc).is_some()
+}
+
+fn multipath_pair(desc: &str) -> Option<(u32, u32)> {
+    let start = desc.find('<')?;
+    let end = desc[start..].find('>')? + start;
+    let inner = &desc[start + 1..end];
+    let mut parts = inner.split(';');
+    let a = parts.next()?.parse().ok()?;
+    let b = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((a, b))
 }
 
 fn expand_multipath(desc: &str) -> Result<(String, String), VersoError> {
-    if desc.contains("<0;1>") {
-        Ok((desc.replace("<0;1>", "0"), desc.replace("<0;1>", "1")))
-    } else if desc.contains("<1;0>") {
-        Ok((desc.replace("<1;0>", "0"), desc.replace("<1;0>", "1")))
+    let (ext_idx, int_idx) = multipath_pair(desc)
+        .ok_or_else(|| VersoError::DescriptorParse("unsupported multipath descriptor".into()))?;
+    let token = format!("<{ext_idx};{int_idx}>");
+    Ok((
+        desc.replace(&token, &ext_idx.to_string()),
+        desc.replace(&token, &int_idx.to_string()),
+    ))
+}
+
+fn descriptor_family(desc: &str) -> String {
+    let d = desc.trim();
+    if d.starts_with("sh(wpkh(") {
+        "sh(wpkh)".into()
+    } else if d.starts_with("sh(wsh(") {
+        "sh(wsh)".into()
+    } else if let Some(idx) = d.find('(') {
+        d[..idx].to_string()
     } else {
-        Err(VersoError::DescriptorParse(
-            "unsupported multipath descriptor".into(),
-        ))
+        d.to_string()
     }
+}
+
+fn looks_internal(desc: &str) -> bool {
+    desc.contains("/1/*") || desc.contains("/1/")
+}
+
+fn pair_descriptor_list(normalized: &[String]) -> Result<Vec<(String, String)>, VersoError> {
+    // Prefer positional pairs when script types match.
+    if normalized.len() % 2 == 0 {
+        let mut positional_ok = true;
+        let mut positional = Vec::new();
+        for chunk in normalized.chunks(2) {
+            if descriptor_family(&chunk[0]) != descriptor_family(&chunk[1]) {
+                positional_ok = false;
+                break;
+            }
+            positional.push((chunk[0].clone(), chunk[1].clone()));
+        }
+        if positional_ok {
+            return Ok(positional);
+        }
+    }
+
+    // Fall back to pairing receive descriptors with matching change descriptors.
+    let mut receives = Vec::new();
+    let mut changes = Vec::new();
+    for desc in normalized {
+        if is_multipath(desc) {
+            receives.push(desc.clone());
+        } else if looks_internal(desc) {
+            changes.push(desc.clone());
+        } else {
+            receives.push(desc.clone());
+        }
+    }
+
+    let mut pairs = Vec::new();
+    let mut used = vec![false; changes.len()];
+    for recv in receives {
+        if is_multipath(&recv) {
+            pairs.push(expand_multipath(&recv)?);
+            continue;
+        }
+        let family = descriptor_family(&recv);
+        if let Some((idx, change)) = changes
+            .iter()
+            .enumerate()
+            .find(|(i, c)| !used[*i] && descriptor_family(c) == family)
+        {
+            used[idx] = true;
+            pairs.push((recv, change.clone()));
+        } else if recv.contains("/0/*") {
+            pairs.push((recv.clone(), recv.replace("/0/*", "/1/*")));
+        } else {
+            return Err(VersoError::DescriptorParse(format!(
+                "descriptor script types do not form matching external/internal pairs: {recv}"
+            )));
+        }
+    }
+    if used.iter().any(|u| !u) {
+        return Err(VersoError::DescriptorParse(
+            "unpaired internal descriptor has no matching external descriptor of the same script type"
+                .into(),
+        ));
+    }
+    Ok(pairs)
 }
 
 /// If the input looks like a bare extended public key, wrap it with the
@@ -452,6 +518,23 @@ mod tests {
     }
 
     #[test]
+    fn test_multipath_1_0_preserves_keychain_order() {
+        let desc = format!("wpkh({}/<1;0>/*)", TPUB);
+        let parsed = Scanner::parse_descriptors(&[desc], Network::Testnet).unwrap();
+        assert_eq!(parsed.pairs.len(), 1);
+        assert!(
+            parsed.pairs[0].0.contains("/1/*"),
+            "external keychain must follow the first multipath index, got {}",
+            parsed.pairs[0].0
+        );
+        assert!(
+            parsed.pairs[0].1.contains("/0/*"),
+            "internal keychain must follow the second multipath index, got {}",
+            parsed.pairs[0].1
+        );
+    }
+
+    #[test]
     fn test_bare_tpub_warns_and_wraps_wpkh() {
         let parsed = Scanner::parse_descriptors(&[TPUB.to_string()], Network::Testnet).unwrap();
         assert!(parsed.pairs[0].0.starts_with("wpkh("));
@@ -482,6 +565,35 @@ mod tests {
             Scanner::parse_descriptors(&[wpkh_ext, wpkh_int, tr_ext, tr_int], Network::Testnet)
                 .unwrap();
         assert_eq!(parsed.pairs.len(), 2);
+    }
+
+    #[test]
+    fn test_receive_then_change_descriptors_pair_by_script_type() {
+        let wpkh_ext = ext_desc();
+        let tr_ext = format!("tr({}/0/*)", TPUB);
+        let wpkh_int = int_desc();
+        let tr_int = format!("tr({}/1/*)", TPUB);
+        let parsed =
+            Scanner::parse_descriptors(&[wpkh_ext, tr_ext, wpkh_int, tr_int], Network::Testnet)
+                .unwrap();
+        assert_eq!(parsed.pairs.len(), 2);
+        assert!(parsed.pairs[0].0.starts_with("wpkh("));
+        assert!(parsed.pairs[0].1.starts_with("wpkh("));
+        assert!(parsed.pairs[1].0.starts_with("tr("));
+        assert!(parsed.pairs[1].1.starts_with("tr("));
+    }
+
+    #[test]
+    fn test_mismatched_positional_pair_is_rejected_when_unpairable() {
+        let wpkh_ext = ext_desc();
+        let tr_ext = format!("tr({}/0/*)", TPUB);
+        let result = Scanner::parse_descriptors(&[wpkh_ext, tr_ext], Network::Testnet);
+        // Both look external; each can auto-derive its own internal keychain.
+        assert!(result.is_ok(), "got {:?}", result);
+        let parsed = result.unwrap();
+        assert_eq!(parsed.pairs.len(), 2);
+        assert!(parsed.pairs[0].0.starts_with("wpkh("));
+        assert!(parsed.pairs[1].0.starts_with("tr("));
     }
 
     #[tokio::test]

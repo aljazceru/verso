@@ -19,7 +19,9 @@ pub fn LoadingView(
     scan_percent: Signal<f32>,
     scan_phase: Signal<String>,
     cancel_flag: Signal<Arc<AtomicBool>>,
+    scan_id: Signal<u64>,
 ) -> Element {
+    let _ = scan_id;
     let desc = descriptor();
     let short_desc = shorten_descriptor(&desc);
     let lines = log.read();

@@ -199,7 +199,12 @@ impl WalletGraph {
             seed_txids.extend(w.transactions().map(|wt| wt.tx_node.txid));
         }
 
-        let mut disk_cache = load_tx_cache(config.data_dir.as_deref());
+        let cache_dir = if config.ephemeral {
+            None
+        } else {
+            config.data_dir.as_deref()
+        };
+        let mut disk_cache = load_tx_cache(cache_dir);
 
         // ── 1. Fetch full transactions with bounded ancestry + parallelism ──
         let mut tx_cache: HashMap<Txid, Transaction> = HashMap::new();
@@ -289,7 +294,9 @@ impl WalletGraph {
             }
         }
 
-        persist_tx_cache(config.data_dir.as_deref(), &disk_cache);
+        if !config.ephemeral {
+            persist_tx_cache(config.data_dir.as_deref(), &disk_cache);
+        }
 
         // ── 2. Resolve inputs and outputs ────────────────────────────────────
         // We iterate over a collected snapshot so we can borrow tx_cache freely
@@ -366,6 +373,20 @@ impl WalletGraph {
             internal_scripts,
             notes,
         })
+    }
+
+    /// External and internal revealed addresses for each descriptor-pair wallet.
+    pub fn keychain_groups(&self) -> Vec<(Vec<Address>, Vec<Address>)> {
+        self.wallets
+            .iter()
+            .map(|wallet| {
+                let w = wallet.as_wallet();
+                (
+                    revealed_addresses(w, KeychainKind::External, self.network).collect(),
+                    revealed_addresses(w, KeychainKind::Internal, self.network).collect(),
+                )
+            })
+            .collect()
     }
 
     /// Walk ancestors of a transaction using BFS through `tx_cache`.
@@ -599,7 +620,8 @@ fn revealed_addresses(
 pub struct MockUtxo {
     pub txid: Txid,
     pub vout: u32,
-    pub address: Address,
+    pub address: Option<Address>,
+    pub script: ScriptBuf,
     pub value_sats: u64,
     pub confirmations: u32,
     pub is_change: bool,
@@ -609,6 +631,7 @@ pub struct MockUtxo {
 pub struct MockWalletGraph {
     our_addrs: Vec<Address>,
     our_change_addrs: Vec<Address>,
+    our_scripts: Vec<ScriptBuf>,
     txids: Vec<Txid>,
     tx_map: HashMap<Txid, Transaction>,
     input_map: HashMap<Txid, Vec<InputInfo>>,
@@ -646,6 +669,7 @@ impl GraphView for MockWalletGraph {
             .iter()
             .chain(self.our_change_addrs.iter())
             .any(|a| *a.script_pubkey() == *script)
+            || self.our_scripts.iter().any(|s| s == script)
     }
 
     fn is_change(&self, script: &Script) -> bool {
@@ -682,8 +706,8 @@ impl GraphView for MockWalletGraph {
             .map(|u| UtxoInfo {
                 txid: u.txid,
                 vout: u.vout,
-                address: Some(u.address.clone()),
-                script: u.address.script_pubkey(),
+                address: u.address.clone(),
+                script: u.script.clone(),
                 value_sats: u.value_sats,
                 confirmations: u.confirmations,
                 is_change: u.is_change,
@@ -759,6 +783,7 @@ impl MockGraphBuilder {
             graph: MockWalletGraph {
                 our_addrs: Vec::new(),
                 our_change_addrs: Vec::new(),
+                our_scripts: Vec::new(),
                 txids: Vec::new(),
                 tx_map: HashMap::new(),
                 input_map: HashMap::new(),
@@ -827,6 +852,34 @@ impl MockGraphBuilder {
         self
     }
 
+    /// Receive to a raw script that may not have a standard address.
+    pub fn with_script_receive_tx(mut self, txid: Txid, script: ScriptBuf, sats: u64) -> Self {
+        use bitcoin::{Amount, TxIn, TxOut};
+
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::locktime::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(sats),
+                script_pubkey: script.clone(),
+            }],
+        };
+        self.graph.our_scripts.push(script.clone());
+        let out_info = OutputInfo {
+            address: Address::from_script(&script, Network::Regtest).ok(),
+            script,
+            value_sats: sats,
+            is_ours: true,
+            is_change: false,
+        };
+        self.graph.txids.push(txid);
+        self.graph.tx_map.insert(txid, tx);
+        self.graph.input_map.insert(txid, Vec::new());
+        self.graph.output_map.insert(txid, vec![out_info]);
+        self
+    }
+
     /// Add a spend transaction.
     ///
     /// `inputs` is a list of `(parent_txid, vout, value_sats)`.
@@ -887,7 +940,8 @@ impl MockGraphBuilder {
                             .chain(self.graph.our_change_addrs.iter())
                             .any(|o| o == a)
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || self.graph.our_scripts.iter().any(|s| s == &script);
 
                 InputInfo {
                     address: addr,
@@ -937,7 +991,30 @@ impl MockGraphBuilder {
         self.graph.utxo_list.push(MockUtxo {
             txid,
             vout,
-            address: addr,
+            script: addr.script_pubkey(),
+            address: Some(addr),
+            value_sats: sats,
+            confirmations: confs,
+            is_change: false,
+        });
+        self
+    }
+
+    /// Add a UTXO identified only by script (P2PK / bare multisig).
+    pub fn with_script_utxo(
+        mut self,
+        txid: Txid,
+        vout: u32,
+        script: ScriptBuf,
+        sats: u64,
+        confs: u32,
+    ) -> Self {
+        self.graph.our_scripts.push(script.clone());
+        self.graph.utxo_list.push(MockUtxo {
+            txid,
+            vout,
+            address: Address::from_script(&script, Network::Regtest).ok(),
+            script,
             value_sats: sats,
             confirmations: confs,
             is_change: false,
@@ -957,7 +1034,8 @@ impl MockGraphBuilder {
         self.graph.utxo_list.push(MockUtxo {
             txid,
             vout,
-            address: addr,
+            script: addr.script_pubkey(),
+            address: Some(addr),
             value_sats: sats,
             confirmations: confs,
             is_change: true,
@@ -1180,6 +1258,38 @@ mod tests {
         assert_eq!(graph.mock_utxos().len(), 1);
         assert_eq!(graph.mock_utxos()[0].value_sats, 500_000);
         assert_eq!(graph.mock_utxos()[0].confirmations, 10);
+    }
+
+    #[test]
+    fn test_tx_cache_write_respects_ephemeral_flag() {
+        let dir = std::env::temp_dir().join(format!("verso-txcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("verso_txcache.json");
+
+        let mut persisted = crate::config::ScanConfig::unit_test();
+        persisted.ephemeral = false;
+        persisted.data_dir = Some(dir.clone());
+        if !persisted.ephemeral {
+            persist_tx_cache(persisted.data_dir.as_deref(), &HashMap::new());
+        }
+        assert!(
+            cache_path.exists(),
+            "persisted scans may write the tx cache"
+        );
+
+        std::fs::remove_file(&cache_path).unwrap();
+        let mut ephemeral = crate::config::ScanConfig::unit_test();
+        ephemeral.ephemeral = true;
+        ephemeral.data_dir = Some(dir.clone());
+        if !ephemeral.ephemeral {
+            persist_tx_cache(ephemeral.data_dir.as_deref(), &HashMap::new());
+        }
+        assert!(
+            !cache_path.exists(),
+            "ephemeral / --no-persist scans must not write verso_txcache.json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

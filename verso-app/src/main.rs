@@ -45,6 +45,7 @@ fn app() -> Element {
     let scan_percent = use_signal(|| 0.0f32);
     let scan_phase = use_signal(|| "init".to_string());
     let cancel_flag = use_signal(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let scan_id = use_signal(|| 0u64);
     let scan_network = use_signal(|| "mainnet".to_string());
     let mut dark_mode = use_signal(|| true);
 
@@ -94,12 +95,12 @@ fn app() -> Element {
                     state::Screen::Input => rsx! {
                         screens::input::InputView {
                             screen, descriptor, report, scan_error, log, rpc_test_status,
-                            scan_percent, scan_phase, cancel_flag, scan_network,
+                            scan_percent, scan_phase, cancel_flag, scan_id, scan_network,
                         }
                     },
                     state::Screen::Loading => rsx! {
                         screens::loading::LoadingView {
-                            screen, log, descriptor, scan_percent, scan_phase, cancel_flag,
+                            screen, log, descriptor, scan_percent, scan_phase, cancel_flag, scan_id,
                         }
                     },
                     state::Screen::Report => rsx! {

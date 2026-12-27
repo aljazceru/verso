@@ -134,12 +134,3 @@ pub fn is_public_esplora_url(url: &str) -> bool {
         || lower.contains("mempool.emzy.de")
         || lower.contains("blockstream.com")
 }
-
-/// Suggested local / privacy-preserving Esplora endpoints.
-pub fn local_esplora_presets() -> &'static [(&'static str, &'static str)] {
-    &[
-        ("Local electrs / Esplora", "http://127.0.0.1:3002"),
-        ("Local Esplora (HTTP)", "http://127.0.0.1:50001"),
-        ("Tor local proxy", "http://127.0.0.1:9050"),
-    ]
-}

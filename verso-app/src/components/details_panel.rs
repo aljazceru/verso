@@ -193,7 +193,7 @@ fn is_base58_address(value: &str) -> bool {
         return false;
     }
     match value.chars().next() {
-        Some('1' | '3' | '2' | 'm' | 'n' | 'M' | 'N') => {}
+        Some('1' | '3' | '2' | 'm' | 'n') => {}
         _ => return false,
     }
     const ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
