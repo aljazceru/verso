@@ -1,9 +1,23 @@
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::PathBuf;
+use verso_core::report::{Finding, FindingType, Report, Severity};
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum OutputFormat {
+    /// Machine-readable JSON report (default)
+    Json,
+    /// Human-readable terminal summary
+    Text,
+}
 
 #[derive(Parser, Debug)]
-#[command(name = "verso", about = "Bitcoin wallet privacy analyzer")]
+#[command(
+    name = "verso",
+    version,
+    about = "Bitcoin wallet privacy and quantum-exposure analyzer"
+)]
 struct Cli {
     /// Bitcoin wallet descriptors (one or more; pairs of external+internal)
     #[arg(required = true, num_args = 1..)]
@@ -64,6 +78,10 @@ struct Cli {
     /// Don't persist wallet state (ephemeral scan)
     #[arg(long)]
     no_persist: bool,
+
+    /// Output format: "json" (default) or "text"
+    #[arg(long, short = 'f', value_enum, default_value_t = OutputFormat::Json)]
+    format: OutputFormat,
 
     /// Pretty-print JSON output
     #[arg(long, short = 'p')]
@@ -190,19 +208,114 @@ async fn main() {
     };
 
     match verso_core::scan(config).await {
-        Ok(report) => {
-            let json = if cli.pretty {
-                serde_json::to_string_pretty(&report).unwrap()
-            } else {
-                serde_json::to_string(&report).unwrap()
-            };
-            println!("{}", json);
-        }
+        Ok(report) => match cli.format {
+            OutputFormat::Json => {
+                let json = if cli.pretty {
+                    serde_json::to_string_pretty(&report).unwrap()
+                } else {
+                    serde_json::to_string(&report).unwrap()
+                };
+                println!("{}", json);
+            }
+            OutputFormat::Text => {
+                print!("{}", format_report_text(&report));
+            }
+        },
         Err(e) => {
             eprintln!("Error: {}", e);
             std::process::exit(1);
         }
     }
+}
+
+fn format_btc(sats: u64) -> String {
+    let whole = sats / 100_000_000;
+    let frac = sats % 100_000_000;
+    format!("{whole}.{frac:08} BTC ({sats} sats)")
+}
+
+fn severity_label(sev: &Severity) -> &'static str {
+    match sev {
+        Severity::Critical => "CRITICAL",
+        Severity::High => "HIGH",
+        Severity::Medium => "MEDIUM",
+        Severity::Low => "LOW",
+    }
+}
+
+fn format_finding_block(out: &mut String, f: &Finding) {
+    let _ = writeln!(
+        out,
+        "  [{:<8}] {:?}: {}",
+        severity_label(&f.severity),
+        f.finding_type,
+        f.description
+    );
+    if let Some(ref fix) = f.correction {
+        let _ = writeln!(out, "             Fix: {fix}");
+    }
+}
+
+fn format_report_text(report: &Report) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "=== Verso Privacy & Quantum Exposure Audit ===");
+    let _ = writeln!(
+        out,
+        "Score: {}/100  |  Findings: {}  |  Warnings: {}  |  Status: {}",
+        report.summary.privacy_score,
+        report.summary.findings,
+        report.summary.warnings,
+        if report.summary.clean {
+            "CLEAN"
+        } else if !report.findings.is_empty() {
+            "FINDINGS DETECTED"
+        } else {
+            "WARNINGS ONLY"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "Stats: {} txs | {} addresses | {} UTXOs | {}",
+        report.stats.transactions_analyzed,
+        report.stats.addresses_derived,
+        report.stats.total_utxos,
+        format_btc(report.stats.total_balance_sats),
+    );
+
+    if let Some(q) = report
+        .findings
+        .iter()
+        .find(|f| f.finding_type == FindingType::ExposedPubkey)
+    {
+        let sats = q.details["total_sats_at_risk"].as_u64().unwrap_or(0);
+        let count = q.details["outputs"].as_array().map_or(0, |arr| arr.len());
+        let _ = writeln!(
+            out,
+            "Quantum risk: {} funded output(s) with exposed pubkeys totaling {}",
+            count,
+            format_btc(sats)
+        );
+    }
+
+    if !report.findings.is_empty() {
+        let _ = writeln!(out, "\nFindings ({}):", report.findings.len());
+        for f in &report.findings {
+            format_finding_block(&mut out, f);
+        }
+    }
+
+    if !report.warnings.is_empty() {
+        let _ = writeln!(out, "\nWarnings ({}):", report.warnings.len());
+        for w in &report.warnings {
+            format_finding_block(&mut out, w);
+        }
+    }
+
+    if report.summary.clean {
+        let _ = writeln!(out, "\nNo privacy leaks or quantum-exposed UTXOs detected.");
+    }
+
+    out
 }
 
 fn parse_txids(s: &str) -> Result<HashSet<bitcoin::Txid>, String> {
@@ -218,4 +331,66 @@ fn parse_txids(s: &str) -> Result<HashSet<bitcoin::Txid>, String> {
         txids.insert(parsed);
     }
     Ok(txids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verso_core::report::{FindingCategory, Stats, Summary};
+
+    #[test]
+    fn test_parse_network_aliases() {
+        assert_eq!(parse_network("mainnet").unwrap(), bitcoin::Network::Bitcoin);
+        assert_eq!(parse_network("bitcoin").unwrap(), bitcoin::Network::Bitcoin);
+        assert_eq!(
+            parse_network("testnet4").unwrap(),
+            bitcoin::Network::Testnet4
+        );
+        assert_eq!(parse_network("signet").unwrap(), bitcoin::Network::Signet);
+        assert_eq!(parse_network("regtest").unwrap(), bitcoin::Network::Regtest);
+        assert!(parse_network("unknown").is_err());
+    }
+
+    #[test]
+    fn test_parse_txids_valid_and_invalid() {
+        let valid = "0000000000000000000000000000000000000000000000000000000000000001";
+        let set = parse_txids(&format!(" {valid} , ")).unwrap();
+        assert_eq!(set.len(), 1);
+        assert!(parse_txids("not-a-txid").is_err());
+    }
+
+    #[test]
+    fn test_format_report_text_includes_quantum_and_findings() {
+        let findings = vec![Finding {
+            finding_type: FindingType::ExposedPubkey,
+            severity: Severity::Critical,
+            description:
+                "1 unspent output(s) have exposed public keys (150000 sats at quantum risk)".into(),
+            details: serde_json::json!({
+                "total_sats_at_risk": 150_000,
+                "outputs": [{ "address": "bc1p...", "amount_sats": 150_000 }]
+            }),
+            correction: Some("Move funds to a fresh P2WPKH address.".into()),
+            category: FindingCategory::Finding,
+        }];
+        let warnings = vec![];
+        let summary = Summary::from_findings(&findings, &warnings);
+        let report = Report {
+            findings,
+            warnings,
+            stats: Stats {
+                transactions_analyzed: 3,
+                addresses_derived: 20,
+                total_utxos: 1,
+                total_balance_sats: 150_000,
+            },
+            summary,
+        };
+        let text = format_report_text(&report);
+        assert!(text.contains("Verso Privacy & Quantum Exposure Audit"));
+        assert!(text.contains("Quantum risk: 1 funded output(s)"));
+        assert!(text.contains("0.00150000 BTC (150000 sats)"));
+        assert!(text.contains("[CRITICAL] ExposedPubkey"));
+        assert!(text.contains("Fix: Move funds to a fresh P2WPKH address."));
+    }
 }

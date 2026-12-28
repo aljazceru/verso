@@ -111,8 +111,8 @@ impl Scanner {
                 validate_descriptor(&int, network)?;
                 pairs.push((ext, int));
             } else if single.contains("/0/*") {
-                let internal = single.replace("/0/*", "/1/*");
                 validate_descriptor(single, network)?;
+                let internal = derive_internal_from_external(single);
                 validate_descriptor(&internal, network)?;
                 pairs.push((single.clone(), internal));
             } else {
@@ -224,13 +224,37 @@ fn multipath_pair(desc: &str) -> Option<(u32, u32)> {
     Some((a, b))
 }
 
+fn strip_checksum(desc: &str) -> &str {
+    desc.split_once('#').map_or(desc, |(body, _)| body)
+}
+
+fn verify_checksum_if_present(desc: &str) -> Result<(), VersoError> {
+    if let Some((body, provided)) = desc.split_once('#') {
+        let expected = miniscript::descriptor::checksum::desc_checksum(body).map_err(|e| {
+            VersoError::DescriptorParse(format!("invalid descriptor checksum: {e}"))
+        })?;
+        if provided != expected {
+            return Err(VersoError::DescriptorParse(format!(
+                "invalid descriptor checksum: expected #{expected}, got #{provided}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn derive_internal_from_external(desc: &str) -> String {
+    strip_checksum(desc).replace("/0/*", "/1/*")
+}
+
 fn expand_multipath(desc: &str) -> Result<(String, String), VersoError> {
+    verify_checksum_if_present(desc)?;
     let (ext_idx, int_idx) = multipath_pair(desc)
         .ok_or_else(|| VersoError::DescriptorParse("unsupported multipath descriptor".into()))?;
     let token = format!("<{ext_idx};{int_idx}>");
+    let body = strip_checksum(desc);
     Ok((
-        desc.replace(&token, &ext_idx.to_string()),
-        desc.replace(&token, &int_idx.to_string()),
+        body.replace(&token, &ext_idx.to_string()),
+        body.replace(&token, &int_idx.to_string()),
     ))
 }
 
@@ -253,7 +277,7 @@ fn looks_internal(desc: &str) -> bool {
 
 fn pair_descriptor_list(normalized: &[String]) -> Result<Vec<(String, String)>, VersoError> {
     // Prefer positional pairs when script types match.
-    if normalized.len() % 2 == 0 {
+    if normalized.len().is_multiple_of(2) {
         let mut positional_ok = true;
         let mut positional = Vec::new();
         for chunk in normalized.chunks(2) {
@@ -297,7 +321,8 @@ fn pair_descriptor_list(normalized: &[String]) -> Result<Vec<(String, String)>, 
             used[idx] = true;
             pairs.push((recv, change.clone()));
         } else if recv.contains("/0/*") {
-            pairs.push((recv.clone(), recv.replace("/0/*", "/1/*")));
+            verify_checksum_if_present(&recv)?;
+            pairs.push((recv.clone(), derive_internal_from_external(&recv)));
         } else {
             return Err(VersoError::DescriptorParse(format!(
                 "descriptor script types do not form matching external/internal pairs: {recv}"
@@ -551,6 +576,38 @@ mod tests {
     #[test]
     fn test_invalid_checksum_rejected() {
         let desc = format!("wpkh({}/0/*)#aaaaaaaa", TPUB);
+        let result = Scanner::parse_descriptors(&[desc], Network::Testnet);
+        assert!(matches!(result, Err(VersoError::DescriptorParse(_))));
+    }
+
+    #[test]
+    fn test_single_descriptor_with_valid_checksum_auto_derives_internal() {
+        let body = ext_desc();
+        let checksum = miniscript::descriptor::checksum::desc_checksum(&body).unwrap();
+        let with_checksum = format!("{body}#{checksum}");
+        let parsed =
+            Scanner::parse_descriptors(std::slice::from_ref(&with_checksum), Network::Testnet)
+                .expect("valid checksummed single descriptor should parse");
+        assert_eq!(parsed.pairs.len(), 1);
+        assert_eq!(parsed.pairs[0].0, with_checksum);
+        assert_eq!(parsed.pairs[0].1, int_desc());
+    }
+
+    #[test]
+    fn test_multipath_descriptor_with_valid_checksum_expands_cleanly() {
+        let body = format!("wpkh({}/<0;1>/*)", TPUB);
+        let checksum = miniscript::descriptor::checksum::desc_checksum(&body).unwrap();
+        let with_checksum = format!("{body}#{checksum}");
+        let parsed = Scanner::parse_descriptors(&[with_checksum], Network::Testnet)
+            .expect("valid checksummed multipath descriptor should parse");
+        assert_eq!(parsed.pairs.len(), 1);
+        assert_eq!(parsed.pairs[0].0, ext_desc());
+        assert_eq!(parsed.pairs[0].1, int_desc());
+    }
+
+    #[test]
+    fn test_multipath_descriptor_with_invalid_checksum_rejected() {
+        let desc = format!("wpkh({}/<0;1>/*)#aaaaaaaa", TPUB);
         let result = Scanner::parse_descriptors(&[desc], Network::Testnet);
         assert!(matches!(result, Err(VersoError::DescriptorParse(_))));
     }

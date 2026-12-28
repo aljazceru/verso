@@ -127,10 +127,72 @@ pub struct ScanProgress {
 }
 
 /// Returns true when `url` points at a well-known public Esplora operator.
+///
+/// Matches against the URL host (exact domain or subdomain) so local URLs that
+/// happen to mention a public host in their path or query do not false-positive.
 pub fn is_public_esplora_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.contains("blockstream.info")
-        || lower.contains("mempool.space")
-        || lower.contains("mempool.emzy.de")
-        || lower.contains("blockstream.com")
+    const PUBLIC_HOSTS: &[&str] = &[
+        "blockstream.info",
+        "blockstream.com",
+        "mempool.space",
+        "mempool.emzy.de",
+        "mutinynet.com",
+        "mempool.ninja",
+    ];
+    let Some(host) = extract_url_host(url) else {
+        return false;
+    };
+    PUBLIC_HOSTS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return None;
+    }
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next()?.trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let clean = host.trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_public_esplora_host_detection() {
+        assert!(is_public_esplora_url("https://blockstream.info/api"));
+        assert!(is_public_esplora_url(
+            "https://esplora.blockstream.info/testnet/api"
+        ));
+        assert!(is_public_esplora_url("https://mempool.space/api"));
+        assert!(is_public_esplora_url(
+            "https://MEMPOOL.SPACE:443/signet/api"
+        ));
+        assert!(is_public_esplora_url("https://mutinynet.com/api"));
+        assert!(is_public_esplora_url("https://mempool.ninja/api"));
+
+        assert!(!is_public_esplora_url("http://127.0.0.1:3002"));
+        assert!(!is_public_esplora_url(
+            "http://localhost:3002/mempool.space/api"
+        ));
+        assert!(!is_public_esplora_url("http://[::1]:3002"));
+        assert!(!is_public_esplora_url("https://notmempool.space/api"));
+    }
 }
