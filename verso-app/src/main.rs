@@ -6,9 +6,6 @@ mod state;
 
 const APP_HEAD: &str = concat!(
     r#"
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous">
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&display=swap">
     <style>
     "#,
     include_str!("../assets/style.css"),
@@ -24,8 +21,13 @@ fn main() {
         dioxus::LaunchBuilder::desktop()
             .with_cfg(
                 dioxus_desktop::Config::new()
-                    .with_background_color((11, 12, 25, 255))
-                    .with_custom_head(APP_HEAD.to_string()),
+                    .with_background_color((12, 13, 18, 255))
+                    .with_custom_head(APP_HEAD.to_string())
+                    .with_window(
+                        dioxus_desktop::WindowBuilder::new()
+                            .with_title("Verso")
+                            .with_inner_size(dioxus_desktop::LogicalSize::new(1120.0, 820.0)),
+                    ),
             )
             .launch(app);
     }
@@ -40,6 +42,11 @@ fn app() -> Element {
     // Vec<String> log — pushed directly from the background task.
     // No use_effect middleman, so no message is ever dropped.
     let log: Signal<Vec<String>> = use_signal(Vec::new);
+    let scan_percent = use_signal(|| 0.0f32);
+    let scan_phase = use_signal(|| "init".to_string());
+    let cancel_flag = use_signal(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let scan_id = use_signal(|| 0u64);
+    let scan_network = use_signal(|| "mainnet".to_string());
     let mut dark_mode = use_signal(|| true);
 
     let theme = if dark_mode() { "dark" } else { "light" };
@@ -55,10 +62,6 @@ fn app() -> Element {
 
     rsx! {
         if cfg!(target_arch = "wasm32") {
-            document::Link {
-                rel: "stylesheet",
-                href: "https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&display=swap"
-            }
             document::Stylesheet {
                 href: asset!("/assets/style.css")
             }
@@ -70,8 +73,8 @@ fn app() -> Element {
 
             header { class: "app-header",
                 div { class: "app-logo",
-                    "₿ VERSO"
-                    span { "Bitcoin Privacy Auditor" }
+                    "VERSO"
+                    span { "Bitcoin privacy auditor" }
                 }
                 div { class: "header-right",
                     div { class: "header-status",
@@ -92,15 +95,16 @@ fn app() -> Element {
                     state::Screen::Input => rsx! {
                         screens::input::InputView {
                             screen, descriptor, report, scan_error, log, rpc_test_status,
+                            scan_percent, scan_phase, cancel_flag, scan_id, scan_network,
                         }
                     },
                     state::Screen::Loading => rsx! {
                         screens::loading::LoadingView {
-                            screen, log, descriptor,
+                            screen, log, descriptor, scan_percent, scan_phase, cancel_flag, scan_id,
                         }
                     },
                     state::Screen::Report => rsx! {
-                        screens::report::ReportView { screen, report }
+                        screens::report::ReportView { screen, report, descriptor, scan_network }
                     },
                     state::Screen::Error => rsx! {
                         screens::error::ErrorView {

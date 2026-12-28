@@ -31,5 +31,10 @@ fn badge_label(ft: &FindingType) -> &'static str {
         FindingType::TaintedUtxoMerge => "Tainted",
         FindingType::DirectTaint => "Direct Taint",
         FindingType::BehavioralFingerprint => "Behavioral",
+        FindingType::ExposedPubkey => "Exposed Pubkey",
+        FindingType::HistoricalExposedPubkey => "Past Pubkey",
+        FindingType::IncompleteScan => "Incomplete",
+        FindingType::PublicEsplora => "Public Esplora",
+        FindingType::AmbiguousDescriptor => "Descriptor",
     }
 }

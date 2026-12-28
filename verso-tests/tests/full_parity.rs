@@ -6,7 +6,6 @@ use verso_tests::scenarios;
 async fn test_full_parity_all_detectors_fire() {
     let h = RegtestHarness::new();
 
-    // Create all wallets needed across all scenarios
     h.create_wallet("alice");
     h.create_wallet("bob");
     h.create_wallet("carol");
@@ -28,20 +27,17 @@ async fn test_full_parity_all_detectors_fire() {
 
     h.mine_blocks(1);
 
-    // Use a custom config with known risky txids for taint detection
-    let descriptors = h.get_descriptors("alice");
+    let descriptors = h.get_all_script_descriptors("alice");
     let mut config = h.default_scan_config(descriptors);
     config.known_risky_txids = Some(std::collections::HashSet::from([risky_txid]));
 
     let report = verso_core::scan(config).await.unwrap();
 
-    // The wallet should not be clean
     assert!(
         !report.summary.clean,
         "Expected non-clean wallet in full parity test"
     );
 
-    // Should have many findings across all scenarios
     assert!(
         report.findings.len() + report.warnings.len() >= 5,
         "Expected at least 5 findings/warnings but got findings: {}, warnings: {}",
@@ -59,7 +55,6 @@ async fn test_full_parity_all_detectors_fire() {
         .copied()
         .collect();
 
-    // Assert key finding types are present
     assert!(
         all_types.contains(&&FindingType::AddressReuse),
         "Missing AddressReuse; all types: {:?}",
@@ -75,19 +70,16 @@ async fn test_full_parity_all_detectors_fire() {
         "Missing Dust or DustSpending; all types: {:?}",
         all_types
     );
-
-    // UtxoAgeSpread requires at least 2 unspent UTXOs with >= 10 block confirmation
-    // spread. In the combined scenario harness, subsequent scenarios may spend alice's
-    // UTXOs, collapsing the spread. We check for it but don't hard-assert.
-    if !all_types.contains(&&FindingType::UtxoAgeSpread)
-        && !all_types.contains(&&FindingType::DormantUtxos)
-    {
-        println!(
-            "Note: UtxoAgeSpread/DormantUtxos not present in full parity — \
-             expected when later scenarios spend the old UTXOs that would have \
-             created the age spread."
-        );
-    }
+    assert!(
+        all_types.contains(&&FindingType::Consolidation),
+        "Missing Consolidation; all types: {:?}",
+        all_types
+    );
+    assert!(
+        all_types.contains(&&FindingType::ScriptTypeMixing),
+        "Missing ScriptTypeMixing; all types: {:?}",
+        all_types
+    );
 
     println!("Full parity findings: {:?}", all_types);
 }

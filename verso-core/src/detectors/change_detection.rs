@@ -64,11 +64,6 @@ impl Detector for ChangeDetectionDetector {
                 let ch_sats = change.value_sats;
                 let ch_round = is_round(ch_sats);
 
-                // Heuristic 3: internal keychain
-                if change.is_change {
-                    heuristics.insert("internal_keychain");
-                }
-
                 let ch_type = change.address.as_ref().map(|a| graph.script_type(a));
 
                 for payment in &ext_outs {
@@ -137,23 +132,11 @@ mod tests {
     use bitcoin::Network;
 
     use super::*;
-    use crate::config::{BackendConfig, ScanConfig};
+    use crate::config::ScanConfig;
     use crate::graph::MockGraphBuilder;
 
     fn test_config() -> ScanConfig {
-        ScanConfig {
-            descriptors: vec![],
-            network: Network::Regtest,
-            backend: BackendConfig::Esplora {
-                url: "http://localhost".to_string(),
-            },
-            known_risky_txids: None,
-            known_exchange_txids: None,
-            derivation_limit: 1000,
-            data_dir: None,
-            ephemeral: true,
-            progress_tx: None,
-        }
+        ScanConfig::unit_test()
     }
 
     fn make_txid(n: u8) -> bitcoin::Txid {
@@ -227,14 +210,15 @@ mod tests {
     }
 
     #[test]
-    fn test_detects_internal_keychain_heuristic() {
+    fn test_internal_keychain_alone_is_not_enough() {
         let our_addr = regtest_p2tr_address();
         let change_addr = regtest_p2tr_address();
         let ext_addr = regtest_p2tr_address();
         let recv_txid = make_txid(1);
         let spend_txid = make_txid(2);
 
-        // Change output is on the internal keychain — is_change = true
+        // Internal-keychain change with non-round payment and matching script types
+        // must not fire: external observers cannot see HD keychains.
         let graph = MockGraphBuilder::new()
             .with_address(our_addr.clone())
             .with_change_address(change_addr.clone())
@@ -243,21 +227,18 @@ mod tests {
                 spend_txid,
                 vec![(recv_txid, 0, 500_000)],
                 vec![
-                    (ext_addr.clone(), 333_333, false),   // non-round payment
-                    (change_addr.clone(), 166_667, true), // change on internal keychain
+                    (ext_addr.clone(), 333_333, false),
+                    (change_addr.clone(), 166_667, true),
                 ],
             )
             .build();
 
         let config = test_config();
         let findings = ChangeDetectionDetector.detect(&graph, &config);
-
-        assert!(!findings.is_empty(), "Expected change detection finding");
-        let heuristics = findings[0].details["heuristics"].as_array().unwrap();
-        let heuristic_strs: Vec<&str> = heuristics.iter().filter_map(|v| v.as_str()).collect();
         assert!(
-            heuristic_strs.contains(&"internal_keychain"),
-            "Should detect internal_keychain heuristic"
+            findings.is_empty(),
+            "internal keychain alone must not trigger change detection, got {:?}",
+            findings
         );
     }
 

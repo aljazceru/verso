@@ -1,25 +1,25 @@
+use crate::components::CopyButton;
 use dioxus::prelude::*;
-use serde_json::to_string as json_stringify;
 use serde_json::Value;
 
 #[component]
-pub fn DetailsPanel(details: Value) -> Element {
+pub fn DetailsPanel(details: Value, network: String) -> Element {
     rsx! {
         div {
             class: "details-panel",
-            {render_value(&details)}
+            {render_value(&details, &network)}
         }
     }
 }
 
-fn render_value(v: &Value) -> Element {
+fn render_value(v: &Value, network: &str) -> Element {
     match v {
         Value::Object(map) => {
             let rows: Vec<Element> = map
                 .iter()
                 .map(|(key, val)| {
                     let key = key.clone();
-                    let val_elem = render_value(val);
+                    let val_elem = render_value(val, network);
                     rsx! {
                         tr {
                             td { class: "detail-key", "{key}" }
@@ -42,7 +42,8 @@ fn render_value(v: &Value) -> Element {
                     .iter()
                     .map(|item| {
                         let s = item.as_str().unwrap_or_default().to_string();
-                        rsx! { li { "{s}" } }
+                        let inner = render_string(&s, network);
+                        rsx! { li { {inner} } }
                     })
                     .collect();
                 rsx! {
@@ -54,8 +55,8 @@ fn render_value(v: &Value) -> Element {
                 let divs: Vec<Element> = arr
                     .iter()
                     .map(|item| {
-                        let inner = render_value(item);
-                        rsx! { div { class: "array-item", {inner} } }
+                        let inner = render_value(item, network);
+                        rsx! { div { class: "array-item quantum-output", {inner} } }
                     })
                     .collect();
                 rsx! {
@@ -65,43 +66,10 @@ fn render_value(v: &Value) -> Element {
                 }
             }
         }
-        Value::String(s) => {
-            if let Some((kind, url)) = classify_chain_value(s.as_str()) {
-                let full = s.clone();
-                let display = if s.len() > 36 {
-                    format!("{}…{}", &s[..12], &s[s.len() - 10..])
-                } else {
-                    s.clone()
-                };
-                let js_value = json_stringify(&full).unwrap_or_else(|_| "\"\"".to_string());
-                let copy_js = format!("navigator.clipboard.writeText({js_value});");
-                rsx! {
-                    span { class: "chain-value-row",
-                        a {
-                            class: "chain-link",
-                            href: "{url}",
-                            target: "_blank",
-                            rel: "noopener noreferrer",
-                            title: format!("Open {kind} on mempool.space"),
-                            "{display}"
-                        }
-                        button {
-                            class: "copy-btn",
-                            onclick: move |_| {
-                                let _ = dioxus::document::eval(&copy_js);
-                            },
-                            "Copy"
-                        }
-                    }
-                }
-            } else {
-                let s = s.clone();
-                rsx! { span { "{s}" } }
-            }
-        }
+        Value::String(s) => render_string(s, network),
         Value::Number(n) => {
             let n = n.to_string();
-            rsx! { span { "{n}" } }
+            rsx! { span { class: "mono", "{n}" } }
         }
         Value::Bool(b) => {
             let b = b.to_string();
@@ -111,13 +79,103 @@ fn render_value(v: &Value) -> Element {
     }
 }
 
-fn classify_chain_value(value: &str) -> Option<(&'static str, String)> {
+fn render_string(s: &str, network: &str) -> Element {
+    let full = s.to_string();
+    if let Some((kind, url)) = classify_chain_value(s, network) {
+        let display = shorten_ascii_or_chars(s);
+        rsx! {
+            span { class: "chain-value-row",
+                a {
+                    class: "chain-link",
+                    href: "{url}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    title: format!("Open {kind} on a user-clicked explorer link"),
+                    "{display}"
+                }
+                CopyButton { value: full }
+            }
+        }
+    } else if looks_copyable(s) {
+        let display = s.to_string();
+        rsx! {
+            span { class: "chain-value-row",
+                span { class: "mono", "{display}" }
+                CopyButton { value: full }
+            }
+        }
+    } else {
+        let display = s.to_string();
+        rsx! { span { "{display}" } }
+    }
+}
+
+fn looks_copyable(value: &str) -> bool {
+    is_txid(value) || is_address(value) || value.len() > 40
+}
+
+fn explorer_base(network: &str, value: &str) -> Option<&'static str> {
+    match network {
+        "mainnet" | "bitcoin" => Some("https://mempool.space"),
+        "testnet" | "testnet3" => Some("https://mempool.space/testnet"),
+        "testnet4" => Some("https://mempool.space/testnet4"),
+        "signet" => Some("https://mempool.space/signet"),
+        "regtest" => None,
+        _ => {
+            if value.starts_with("bcrt1") || value.starts_with("tb1") {
+                None
+            } else {
+                Some("https://mempool.space")
+            }
+        }
+    }
+}
+
+fn classify_chain_value(value: &str, network: &str) -> Option<(&'static str, String)> {
+    // Explorer links are never opened automatically. Regtest stays local.
+    if network == "regtest" {
+        return None;
+    }
+    let base = explorer_base(network, value)?;
     if is_txid(value) {
-        Some(("transaction", format!("https://mempool.space/tx/{value}")))
+        Some(("transaction", format!("{base}/tx/{value}")))
     } else if is_address(value) {
-        Some(("address", format!("https://mempool.space/address/{value}")))
+        if (value.starts_with("tb1")
+            || value.starts_with("bcrt1")
+            || value.starts_with('m')
+            || value.starts_with('n')
+            || value.starts_with('2'))
+            && (network == "mainnet" || network == "bitcoin")
+        {
+            return None;
+        }
+        if (value.starts_with("bc1") || value.starts_with('1') || value.starts_with('3'))
+            && network != "mainnet"
+            && network != "bitcoin"
+        {
+            return None;
+        }
+        Some(("address", format!("{base}/address/{value}")))
     } else {
         None
+    }
+}
+
+fn shorten_ascii_or_chars(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() > 36 {
+        let start: String = chars.iter().take(12).collect();
+        let end: String = chars
+            .iter()
+            .rev()
+            .take(10)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{start}…{end}")
+    } else {
+        s.to_string()
     }
 }
 
@@ -134,9 +192,8 @@ fn is_base58_address(value: &str) -> bool {
     if !(26..=50).contains(&len) {
         return false;
     }
-    let mut chars = value.chars();
-    match chars.next() {
-        Some('1' | '3' | '2' | 'm' | 'n' | 'M' | 'N') => {}
+    match value.chars().next() {
+        Some('1' | '3' | '2' | 'm' | 'n') => {}
         _ => return false,
     }
     const ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";

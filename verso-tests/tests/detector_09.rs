@@ -13,13 +13,8 @@ async fn test_09_utxo_age_spread_regtest() {
         report
             .findings
             .iter()
-            .any(|f| f.finding_type == FindingType::UtxoAgeSpread)
-            || report
-                .warnings
-                .iter()
-                .any(|f| f.finding_type == FindingType::UtxoAgeSpread),
-        "Expected to find {:?} but got findings: {:?}, warnings: {:?}",
-        FindingType::UtxoAgeSpread,
+            .any(|f| f.finding_type == FindingType::UtxoAgeSpread),
+        "Expected UtxoAgeSpread finding but got findings: {:?}, warnings: {:?}",
         report
             .findings
             .iter()
@@ -38,28 +33,19 @@ async fn test_09_dormant_utxos_regtest() {
     let h = RegtestHarness::new();
     h.create_wallet("alice");
     scenarios::scenario_09_utxo_age_spread(&h);
-    h.mine_blocks(1);
+    // Age the older UTXO past the harness dormant threshold (100 blocks).
+    h.mine_blocks(90);
     let report = h.scan_wallet("alice").await;
-    // DormantUtxos may appear as a warning when there are very old unspent UTXOs
-    let has_dormant = report
-        .findings
-        .iter()
-        .any(|f| f.finding_type == FindingType::DormantUtxos)
-        || report
-            .warnings
-            .iter()
-            .any(|f| f.finding_type == FindingType::DormantUtxos);
-    let has_age_spread = report
-        .findings
-        .iter()
-        .any(|f| f.finding_type == FindingType::UtxoAgeSpread)
-        || report
-            .warnings
-            .iter()
-            .any(|f| f.finding_type == FindingType::UtxoAgeSpread);
     assert!(
-        has_dormant || has_age_spread,
-        "Expected DormantUtxos or UtxoAgeSpread but got findings: {:?}, warnings: {:?}",
+        report
+            .warnings
+            .iter()
+            .any(|f| f.finding_type == FindingType::DormantUtxos)
+            || report
+                .findings
+                .iter()
+                .any(|f| f.finding_type == FindingType::DormantUtxos),
+        "Expected DormantUtxos but got findings: {:?}, warnings: {:?}",
         report
             .findings
             .iter()

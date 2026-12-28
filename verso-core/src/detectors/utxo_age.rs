@@ -17,7 +17,7 @@ impl Detector for UtxoAgeDetector {
         9
     }
 
-    fn detect(&self, graph: &dyn GraphView, _config: &ScanConfig) -> Vec<Finding> {
+    fn detect(&self, graph: &dyn GraphView, config: &ScanConfig) -> Vec<Finding> {
         let mut findings = Vec::new();
 
         let utxos = graph.utxos();
@@ -29,13 +29,13 @@ impl Detector for UtxoAgeDetector {
         }
 
         // Sort by confirmations descending: oldest (most confirmations) first
-        confirmed.sort_by(|a, b| b.confirmations.cmp(&a.confirmations));
+        confirmed.sort_by_key(|u| std::cmp::Reverse(u.confirmations));
 
         let oldest = confirmed.first().unwrap();
         let newest = confirmed.last().unwrap();
         let spread = oldest.confirmations - newest.confirmations;
 
-        if spread >= 10 {
+        if spread >= config.utxo_age_spread_blocks {
             findings.push(Finding {
                 finding_type: FindingType::UtxoAgeSpread,
                 severity: Severity::Low,
@@ -60,11 +60,10 @@ impl Detector for UtxoAgeDetector {
             });
         }
 
-        // DORMANT_UTXOS: any UTXO with >= 100 confirmations
-        const DORMANT_THRESHOLD: u32 = 100;
+        let dormant_threshold = config.utxo_dormant_blocks;
         let dormant: Vec<_> = confirmed
             .iter()
-            .filter(|u| u.confirmations >= DORMANT_THRESHOLD)
+            .filter(|u| u.confirmations >= dormant_threshold)
             .collect();
 
         if !dormant.is_empty() {
@@ -86,7 +85,7 @@ impl Detector for UtxoAgeDetector {
                 description: format!(
                     "{} UTXO(s) have >= {} confirmations (dormant/hoarded coins pattern)",
                     dormant.len(),
-                    DORMANT_THRESHOLD
+                    dormant_threshold
                 ),
                 details: json!({ "utxos": utxo_details }),
                 correction: None,
@@ -108,24 +107,12 @@ mod tests {
     };
 
     use super::*;
-    use crate::config::{BackendConfig, ScanConfig};
+    use crate::config::ScanConfig;
     use crate::graph::MockGraphBuilder;
     use crate::report::FindingType;
 
     fn test_config() -> ScanConfig {
-        ScanConfig {
-            descriptors: vec![],
-            network: Network::Regtest,
-            backend: BackendConfig::Esplora {
-                url: "http://localhost".to_string(),
-            },
-            known_risky_txids: None,
-            known_exchange_txids: None,
-            derivation_limit: 1000,
-            data_dir: None,
-            ephemeral: true,
-            progress_tx: None,
-        }
+        ScanConfig::unit_test()
     }
 
     fn make_txid(n: u8) -> Txid {
@@ -258,5 +245,25 @@ mod tests {
         let findings = UtxoAgeDetector.detect(&graph, &config);
         // Only 1 confirmed UTXO, so no age spread possible
         assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn test_production_thresholds_ignore_small_spread() {
+        let addr = p2tr_addr();
+        let t1 = make_txid(1);
+        let t2 = make_txid(2);
+        let graph = MockGraphBuilder::new()
+            .with_address(addr.clone())
+            .with_utxo(t1, 0, addr.clone(), 100_000, 5)
+            .with_utxo(t2, 0, addr.clone(), 100_000, 50)
+            .build();
+        let mut config = ScanConfig::unit_test();
+        config.utxo_age_spread_blocks = 144;
+        config.utxo_dormant_blocks = 1008;
+        let findings = UtxoAgeDetector.detect(&graph, &config);
+        assert!(
+            findings.is_empty(),
+            "45-block spread must not fire at production thresholds"
+        );
     }
 }

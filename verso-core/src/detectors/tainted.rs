@@ -52,7 +52,7 @@ impl Detector for TaintedDetector {
 
             for (inp_info, tx_in) in inputs.iter().zip(tx.input.iter()) {
                 let parent_txid = tx_in.previous_output.txid;
-                if risky_txids.contains(&parent_txid) {
+                if is_tainted_ancestry(graph, parent_txid, risky_txids, config.ancestry_depth) {
                     tainted_inputs.push(json!({
                         "address": inp_info.address.as_ref().map(|a| a.to_string()),
                         "amount_sats": inp_info.value_sats,
@@ -139,6 +139,42 @@ impl Detector for TaintedDetector {
     }
 }
 
+fn is_tainted_ancestry(
+    graph: &dyn GraphView,
+    start: bitcoin::Txid,
+    risky: &std::collections::HashSet<bitcoin::Txid>,
+    max_depth: u32,
+) -> bool {
+    if risky.contains(&start) {
+        return true;
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((start, 0u32));
+    visited.insert(start);
+
+    while let Some((txid, depth)) = queue.pop_front() {
+        if risky.contains(&txid) {
+            return true;
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        if let Some(tx) = graph.fetch_tx(txid) {
+            for inp in &tx.input {
+                let parent = inp.previous_output.txid;
+                if inp.previous_output.is_null() {
+                    continue;
+                }
+                if visited.insert(parent) {
+                    queue.push_back((parent, depth + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -151,7 +187,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::config::{BackendConfig, ScanConfig};
+    use crate::config::ScanConfig;
     use crate::graph::MockGraphBuilder;
     use crate::report::FindingType;
 
@@ -174,34 +210,13 @@ mod tests {
             set.insert(t);
         }
         ScanConfig {
-            descriptors: vec![],
-            network: Network::Regtest,
-            backend: BackendConfig::Esplora {
-                url: "http://localhost".to_string(),
-            },
             known_risky_txids: Some(set),
-            known_exchange_txids: None,
-            derivation_limit: 1000,
-            data_dir: None,
-            ephemeral: true,
-            progress_tx: None,
+            ..ScanConfig::unit_test()
         }
     }
 
     fn config_no_risky() -> ScanConfig {
-        ScanConfig {
-            descriptors: vec![],
-            network: Network::Regtest,
-            backend: BackendConfig::Esplora {
-                url: "http://localhost".to_string(),
-            },
-            known_risky_txids: None,
-            known_exchange_txids: None,
-            derivation_limit: 1000,
-            data_dir: None,
-            ephemeral: true,
-            progress_tx: None,
-        }
+        ScanConfig::unit_test()
     }
 
     #[test]
@@ -336,5 +351,88 @@ mod tests {
             .filter(|f| f.finding_type == FindingType::DirectTaint)
             .collect();
         assert!(direct.is_empty());
+    }
+
+    #[test]
+    fn test_multi_hop_taint_merge() {
+        let our_addr = p2tr_addr();
+        let hop_addr = p2tr_addr();
+        let clean_addr = p2tr_addr();
+        let out_addr = p2tr_addr();
+
+        let risky_source = make_txid(1);
+        let hop = make_txid(2);
+        let clean_source = make_txid(3);
+        let merge_txid = make_txid(4);
+
+        let graph = MockGraphBuilder::new()
+            .with_address(our_addr.clone())
+            .with_address(hop_addr.clone())
+            .with_address(clean_addr.clone())
+            .with_receive_tx(risky_source, hop_addr.clone(), 100_000)
+            .with_spend_tx(
+                hop,
+                vec![(risky_source, 0, 100_000)],
+                vec![(our_addr.clone(), 99_000, false)],
+            )
+            .with_receive_tx(clean_source, clean_addr.clone(), 100_000)
+            .with_spend_tx(
+                merge_txid,
+                vec![(hop, 0, 99_000), (clean_source, 0, 100_000)],
+                vec![(out_addr.clone(), 194_000, false)],
+            )
+            .build();
+
+        let config = config_with_risky(vec![risky_source]);
+        let findings = TaintedDetector.detect(&graph, &config);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.finding_type == FindingType::TaintedUtxoMerge),
+            "2-hop ancestry of a risky txid must count as tainted, got {:?}",
+            findings
+        );
+    }
+
+    #[test]
+    fn test_ancestry_depth_stops_before_deep_taint() {
+        let our_addr = p2tr_addr();
+        let hop_addr = p2tr_addr();
+        let clean_addr = p2tr_addr();
+        let out_addr = p2tr_addr();
+
+        let risky_source = make_txid(1);
+        let hop = make_txid(2);
+        let clean_source = make_txid(3);
+        let merge_txid = make_txid(4);
+
+        let graph = MockGraphBuilder::new()
+            .with_address(our_addr.clone())
+            .with_address(hop_addr.clone())
+            .with_address(clean_addr.clone())
+            .with_receive_tx(risky_source, hop_addr.clone(), 100_000)
+            .with_spend_tx(
+                hop,
+                vec![(risky_source, 0, 100_000)],
+                vec![(our_addr.clone(), 99_000, false)],
+            )
+            .with_receive_tx(clean_source, clean_addr.clone(), 100_000)
+            .with_spend_tx(
+                merge_txid,
+                vec![(hop, 0, 99_000), (clean_source, 0, 100_000)],
+                vec![(out_addr.clone(), 194_000, false)],
+            )
+            .build();
+
+        let mut config = config_with_risky(vec![risky_source]);
+        config.ancestry_depth = 0;
+        let findings = TaintedDetector.detect(&graph, &config);
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.finding_type != FindingType::TaintedUtxoMerge),
+            "ancestry_depth=0 must not treat a 2-hop parent as tainted, got {:?}",
+            findings
+        );
     }
 }

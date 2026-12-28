@@ -74,3 +74,49 @@ pub fn resolve_db_path(
     let stem = &hex[..16];
     data_dir.join(format!("verso_{}.db", stem))
 }
+
+/// Same as [`resolve_db_path`], with an index suffix so multi-descriptor scans
+/// persist each script-type wallet in its own SQLite file.
+pub fn resolve_db_path_indexed(
+    data_dir: &Path,
+    external_desc: &str,
+    internal_desc: &str,
+    network: Network,
+    index: usize,
+) -> PathBuf {
+    let base = resolve_db_path(data_dir, external_desc, internal_desc, network);
+    if index == 0 {
+        base
+    } else {
+        let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("verso");
+        data_dir.join(format!("{stem}_{index}.db"))
+    }
+}
+
+/// Delete persisted wallet databases in `data_dir` (verso_*.db).
+pub fn clear_cache(data_dir: &Path) -> Result<usize, VersoError> {
+    if !data_dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let entries = std::fs::read_dir(data_dir).map_err(|e| VersoError::Storage(e.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| VersoError::Storage(e.to_string()))?;
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("verso_") && (name.ends_with(".db") || name.ends_with(".json")) {
+            std::fs::remove_file(&path).map_err(|e| VersoError::Storage(e.to_string()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Default on-disk cache directory for GUI / CLI persistence.
+pub fn default_data_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home).join(".verso")
+    } else {
+        PathBuf::from(".verso")
+    }
+}

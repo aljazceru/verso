@@ -15,6 +15,7 @@ pub struct BitcoindBackend {
     client: bitcoincore_rpc::Client,
     #[allow(dead_code)]
     network: Network,
+    txindex: bool,
 }
 
 impl BitcoindBackend {
@@ -27,7 +28,22 @@ impl BitcoindBackend {
         };
         let client = bitcoincore_rpc::Client::new(url, rpc_auth)
             .map_err(|e| VersoError::BackendConnection(e.to_string()))?;
-        Ok(Self { client, network })
+        let txindex = detect_txindex(&client);
+        Ok(Self {
+            client,
+            network,
+            txindex,
+        })
+    }
+}
+
+fn detect_txindex(client: &bitcoincore_rpc::Client) -> bool {
+    match client.call::<serde_json::Value>("getindexinfo", &[]) {
+        Ok(info) => info.get("txindex").is_some(),
+        Err(_) => {
+            // Older nodes may lack getindexinfo; assume missing until a lookup fails.
+            false
+        }
     }
 }
 
@@ -92,14 +108,12 @@ impl ChainBackend for BitcoindBackend {
 
             if let Some(tx) = progress_tx {
                 let current_height = block_event.block_height() as u64;
-                let blocks_total = tip_height
-                    .saturating_sub(start_height as u64)
-                    .max(1);
+                let blocks_total = tip_height.saturating_sub(start_height as u64).max(1);
                 let blocks_done = current_height
                     .saturating_sub(start_height as u64)
                     .min(blocks_total);
                 let should_report = blocks_processed == 1
-                    || blocks_processed % BLOCK_PROGRESS_INTERVAL == 0
+                    || blocks_processed.is_multiple_of(BLOCK_PROGRESS_INTERVAL)
                     || current_height >= tip_height;
 
                 if should_report {
@@ -145,15 +159,33 @@ impl ChainBackend for BitcoindBackend {
             Ok(tx) => Ok(Some(tx)),
             Err(err) => {
                 let msg = err.to_string().to_lowercase();
+                if msg.contains("use -txindex") || msg.contains("txindex") {
+                    return Err(VersoError::Rpc(
+                        "Bitcoin Core cannot fetch this transaction because -txindex is disabled. \
+                         Restart bitcoind with -txindex=1 for a complete ancestry scan."
+                            .into(),
+                    ));
+                }
                 if msg.contains("no such mempool transaction")
                     || msg.contains("no such transaction")
                     || msg.contains("not found")
                 {
+                    if !self.txindex {
+                        return Err(VersoError::Rpc(
+                            "Bitcoin Core returned no transaction and -txindex appears disabled. \
+                             Enable -txindex=1 so parent transactions can be resolved."
+                                .into(),
+                        ));
+                    }
                     Ok(None)
                 } else {
                     Err(VersoError::Rpc(err.to_string()))
                 }
             }
         }
+    }
+
+    fn has_full_tx_index(&self) -> bool {
+        self.txindex
     }
 }
