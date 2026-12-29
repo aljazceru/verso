@@ -275,17 +275,36 @@ fn looks_internal(desc: &str) -> bool {
     desc.contains("/1/*") || desc.contains("/1/")
 }
 
+fn descriptor_key_stem(desc: &str) -> String {
+    let body = strip_checksum(desc);
+    body.replace("/0/*", "/{c}/*")
+        .replace("/1/*", "/{c}/*")
+        .replace("/0/", "/{c}/")
+        .replace("/1/", "/{c}/")
+}
+
 fn pair_descriptor_list(normalized: &[String]) -> Result<Vec<(String, String)>, VersoError> {
-    // Prefer positional pairs when script types match.
+    // Prefer positional pairs when script types match AND the entries actually look
+    // like external+internal pairs (never mis-pair multipath descriptors or two
+    // separate wallets' /0/* receive descriptors).
     if normalized.len().is_multiple_of(2) {
         let mut positional_ok = true;
         let mut positional = Vec::new();
         for chunk in normalized.chunks(2) {
-            if descriptor_family(&chunk[0]) != descriptor_family(&chunk[1]) {
+            let a = &chunk[0];
+            let b = &chunk[1];
+            let either_multipath = is_multipath(a) || is_multipath(b);
+            let both_external = a.contains("/0/*") && b.contains("/0/*");
+            let both_internal = looks_internal(a) && looks_internal(b);
+            if either_multipath
+                || both_external
+                || both_internal
+                || descriptor_family(a) != descriptor_family(b)
+            {
                 positional_ok = false;
                 break;
             }
-            positional.push((chunk[0].clone(), chunk[1].clone()));
+            positional.push((a.clone(), b.clone()));
         }
         if positional_ok {
             return Ok(positional);
@@ -313,11 +332,21 @@ fn pair_descriptor_list(normalized: &[String]) -> Result<Vec<(String, String)>, 
             continue;
         }
         let family = descriptor_family(&recv);
-        if let Some((idx, change)) = changes
+        let recv_stem = descriptor_key_stem(&recv);
+        // Prefer an exact key-stem match first (important when scanning multiple
+        // wallets in batch mode), then fall back to matching descriptor family.
+        let matched = changes
             .iter()
             .enumerate()
-            .find(|(i, c)| !used[*i] && descriptor_family(c) == family)
-        {
+            .find(|(i, c)| !used[*i] && descriptor_key_stem(c) == recv_stem)
+            .or_else(|| {
+                changes
+                    .iter()
+                    .enumerate()
+                    .find(|(i, c)| !used[*i] && descriptor_family(c) == family)
+            });
+
+        if let Some((idx, change)) = matched {
             used[idx] = true;
             pairs.push((recv, change.clone()));
         } else if recv.contains("/0/*") {
@@ -341,6 +370,14 @@ fn pair_descriptor_list(normalized: &[String]) -> Result<Vec<(String, String)>, 
 /// If the input looks like a bare extended public key, wrap it with the
 /// SLIP-132 implied script type.
 fn auto_wrap_key(s: &str) -> Result<(String, Option<String>), VersoError> {
+    if !s.contains('(')
+        && s.parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .is_ok()
+    {
+        return Err(VersoError::DescriptorParse(format!(
+            "bare Bitcoin address '{s}' cannot be synced directly; provide a watch-only output              descriptor (e.g. wpkh(...), tr(...)) or extended public key (xpub/ypub/zpub)"
+        )));
+    }
     let bare_prefixes = ["xpub", "ypub", "zpub", "tpub", "upub", "vpub"];
     let is_bare = bare_prefixes.iter().any(|p| s.starts_with(p)) && !s.contains('(');
     if !is_bare {
@@ -671,5 +708,43 @@ mod tests {
             "Scanner::new should succeed in ephemeral mode: {:?}",
             scanner.err()
         );
+    }
+
+    #[test]
+    fn test_two_external_descriptors_from_different_wallets_do_not_mis_pair() {
+        let a = format!("wpkh({}/0/*)", TPUB);
+        let b = format!("wpkh({}/84'/1'/0'/0/*)", TPUB);
+        let parsed = Scanner::parse_descriptors(&[a.clone(), b.clone()], Network::Testnet)
+            .expect("two separate /0/* wallets should parse into two pairs");
+        assert_eq!(parsed.pairs.len(), 2);
+        assert_eq!(parsed.pairs[0].0, a);
+        assert_eq!(parsed.pairs[0].1, format!("wpkh({}/1/*)", TPUB));
+        assert_eq!(parsed.pairs[1].0, b);
+        assert_eq!(parsed.pairs[1].1, format!("wpkh({}/84'/1'/0'/1/*)", TPUB));
+    }
+
+    #[test]
+    fn test_two_multipath_descriptors_expand_independently() {
+        let a = format!("wpkh({}/<0;1>/*)", TPUB);
+        let b = format!("tr({}/<0;1>/*)", TPUB);
+        let parsed = Scanner::parse_descriptors(&[a, b], Network::Testnet)
+            .expect("two multipath descriptors should expand cleanly");
+        assert_eq!(parsed.pairs.len(), 2);
+        assert_eq!(parsed.pairs[0].0, format!("wpkh({}/0/*)", TPUB));
+        assert_eq!(parsed.pairs[0].1, format!("wpkh({}/1/*)", TPUB));
+        assert_eq!(parsed.pairs[1].0, format!("tr({}/0/*)", TPUB));
+        assert_eq!(parsed.pairs[1].1, format!("tr({}/1/*)", TPUB));
+    }
+
+    #[test]
+    fn test_bare_bitcoin_address_returns_actionable_error() {
+        let addr = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string();
+        let err = Scanner::parse_descriptors(&[addr], Network::Bitcoin).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bare Bitcoin address"),
+            "unexpected error: {msg}"
+        );
+        assert!(msg.contains("descriptor"), "unexpected error: {msg}");
     }
 }
