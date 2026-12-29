@@ -11,7 +11,7 @@ Available as a Rust library (`verso-core`), CLI (`verso-cli`), and desktop GUI (
 | Crate | Description |
 |-------|-------------|
 | `verso-core` | Library — watch-only scan engine, 13 detectors, and serializable report types. |
-| `verso-cli` | Command-line interface with JSON (default) and human-readable `--format text` output. |
+| `verso-cli` | Command-line interface with JSON (default), terminal `--format text`, self-contained air-gapped `--format html`, `--output <path>`, and `--batch <file>` portfolio scanning. |
 | `verso-app` | Desktop GUI built with Dioxus (dark/light theme, interactive filters, JSON export). |
 
 ## Detectors
@@ -36,6 +36,7 @@ Available as a Rust library (`verso-core`), CLI (`verso-cli`), and desktop GUI (
 
 ```sh
 verso <DESCRIPTOR> [DESCRIPTOR...] [OPTIONS]
+verso --batch wallets.txt [OPTIONS]
 ```
 
 Supported descriptor inputs:
@@ -63,6 +64,43 @@ verso "tr(xpub.../<0;1>/*)" \
   --esplora-url http://127.0.0.1:3002 \
   --pretty
 ```
+
+### Air-gapped HTML Quantum-Exposure Audit Report
+
+Generate a single-file, zero-CDN, dark-mode executive HTML report that works completely offline (enforced via `Content-Security-Policy: default-src 'none'`), complete with summary risk cards, inline SVG donut and horizontal bar charts by script & exposure category, a sortable/filterable exposed-address table, and a prioritized post-quantum migration checklist:
+
+```sh
+# Export an air-gapped HTML report to disk
+verso "tr(xpub.../<0;1>/*)" \
+  --network mainnet \
+  --backend bitcoind \
+  --bitcoind-cookie ~/.bitcoin/.cookie \
+  --format html \
+  --output quantum-audit.html
+```
+
+### Batch Portfolio Scanning (`--batch`)
+
+Audit multiple wallets and accounts in one pass from a plain-text file (blank lines and `#` comments are ignored, BIP-380 `#checksum` suffixes are preserved, and duplicate entries are deduplicated automatically):
+
+```txt
+# wallets.txt — multi-account portfolio audit
+wpkh(xpubA.../<0;1>/*)#checksum  # Native SegWit cold storage
+tr(xpubB.../<0;1>/*)             # Taproot vault
+zpubC...                         # SLIP-132 hardware wallet
+```
+
+```sh
+# Scan the full portfolio and export an offline HTML audit report
+verso --batch wallets.txt \
+  --network mainnet \
+  --backend bitcoind \
+  --bitcoind-cookie ~/.bitcoin/.cookie \
+  --format html \
+  --output portfolio-quantum-audit.html
+```
+
+`--batch` works with all output formats (`--format json`, `--format text`, and `--format html`) and can also be combined with positional descriptors on the command line.
 
 Scans are ephemeral (in-memory) by default unless `--data-dir <PATH>` is provided.
 

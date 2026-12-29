@@ -1,19 +1,23 @@
 pub mod backend;
+pub mod batch;
 pub mod config;
 pub mod detectors;
 pub mod error;
 pub mod graph;
+pub mod html_report;
 pub mod report;
 pub mod scanner;
 pub mod storage;
 
 pub use backend::ChainBackend;
+pub use batch::{load_batch_file, merge_and_dedup_descriptors, parse_batch_str, BatchInput};
 pub use config::ScanConfig;
 pub use error::VersoError;
 pub use graph::{
     script_type_from_script, GraphView, InputInfo, MockGraphBuilder, MockWalletGraph, OutputInfo,
     ScriptType, WalletGraph,
 };
+pub use html_report::{escape_html, render_html_report, HtmlReportOptions};
 pub use report::Report;
 pub use scanner::Scanner;
 pub use storage::{clear_cache, default_data_dir};

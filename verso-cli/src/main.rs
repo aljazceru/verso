@@ -1,7 +1,9 @@
 use clap::{Parser, ValueEnum};
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use verso_core::batch::{load_batch_file, merge_and_dedup_descriptors};
+use verso_core::html_report::{render_html_report, HtmlReportOptions};
 use verso_core::report::{Finding, FindingType, Report, Severity};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -10,6 +12,8 @@ enum OutputFormat {
     Json,
     /// Human-readable terminal summary
     Text,
+    /// Self-contained air-gapped HTML quantum-exposure audit report
+    Html,
 }
 
 #[derive(Parser, Debug)]
@@ -20,8 +24,12 @@ enum OutputFormat {
 )]
 struct Cli {
     /// Bitcoin wallet descriptors (one or more; pairs of external+internal)
-    #[arg(required = true, num_args = 1..)]
+    #[arg(required_unless_present = "batch", num_args = 0..)]
     descriptors: Vec<String>,
+
+    /// Read descriptors/xpubs from a text file (ignores blank lines and # comments)
+    #[arg(long, value_name = "FILE")]
+    batch: Option<PathBuf>,
 
     /// Bitcoin network
     #[arg(long, default_value = "mainnet")]
@@ -79,9 +87,13 @@ struct Cli {
     #[arg(long)]
     no_persist: bool,
 
-    /// Output format: "json" (default) or "text"
+    /// Output format: "json" (default), "text", or "html"
     #[arg(long, short = 'f', value_enum, default_value_t = OutputFormat::Json)]
     format: OutputFormat,
+
+    /// Write rendered report to a file instead of stdout
+    #[arg(long, short = 'o', value_name = "PATH")]
+    output: Option<PathBuf>,
 
     /// Pretty-print JSON output
     #[arg(long, short = 'p')]
@@ -99,9 +111,92 @@ fn parse_network(name: &str) -> Result<bitcoin::Network, String> {
     }
 }
 
+fn resolve_descriptors(
+    cli_descriptors: &[String],
+    batch_path: Option<&Path>,
+) -> Result<(Vec<String>, bool, usize), String> {
+    if let Some(path) = batch_path {
+        let batch = load_batch_file(path).map_err(|e| e.to_string())?;
+        let (merged, merge_dups) = merge_and_dedup_descriptors(cli_descriptors, &batch.entries);
+        let total_dups = batch.duplicates_removed + merge_dups;
+        if merged.is_empty() {
+            return Err("No descriptors provided".into());
+        }
+        Ok((merged, true, total_dups))
+    } else {
+        let (merged, dups) = merge_and_dedup_descriptors(cli_descriptors, &[]);
+        if merged.is_empty() {
+            return Err("At least one descriptor or --batch <FILE> is required".into());
+        }
+        Ok((merged, false, dups))
+    }
+}
+
+fn render_output(
+    report: &Report,
+    format: OutputFormat,
+    pretty: bool,
+    html_opts: &HtmlReportOptions,
+) -> String {
+    match format {
+        OutputFormat::Json => {
+            if pretty {
+                serde_json::to_string_pretty(report).unwrap()
+            } else {
+                serde_json::to_string(report).unwrap()
+            }
+        }
+        OutputFormat::Text => format_report_text(report),
+        OutputFormat::Html => render_html_report(report, html_opts),
+    }
+}
+
+fn write_or_print_output(
+    rendered: &str,
+    format: OutputFormat,
+    output_path: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(path) = output_path {
+        std::fs::write(path, rendered)
+            .map_err(|e| format!("Failed to write report to '{}': {e}", path.display()))?;
+        let label = match format {
+            OutputFormat::Json => "JSON",
+            OutputFormat::Text => "text",
+            OutputFormat::Html => "HTML",
+        };
+        eprintln!("Wrote {label} report to {}", path.display());
+    } else if matches!(format, OutputFormat::Json) {
+        println!("{rendered}");
+    } else {
+        print!("{rendered}");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+
+    let (descriptors, batch_mode, duplicates_removed) =
+        match resolve_descriptors(&cli.descriptors, cli.batch.as_deref()) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                std::process::exit(1);
+            }
+        };
+
+    if batch_mode {
+        eprintln!(
+            "[batch] Loaded {} unique descriptor/key entry(ies){}",
+            descriptors.len(),
+            if duplicates_removed > 0 {
+                format!(" ({duplicates_removed} duplicate(s) removed)")
+            } else {
+                String::new()
+            }
+        );
+    }
 
     let network = match parse_network(cli.network.as_str()) {
         Ok(n) => n,
@@ -191,9 +286,10 @@ async fn main() {
     });
 
     let ephemeral = cli.no_persist || cli.data_dir.is_none();
+    let wallets_scanned = descriptors.len();
 
     let config = verso_core::config::ScanConfig {
-        descriptors: cli.descriptors,
+        descriptors,
         network,
         backend,
         known_risky_txids,
@@ -207,20 +303,22 @@ async fn main() {
         ..verso_core::config::ScanConfig::defaults()
     };
 
+    let html_opts = HtmlReportOptions {
+        title: None,
+        network: Some(cli.network.clone()),
+        wallets_scanned: Some(wallets_scanned),
+        batch_mode,
+        duplicates_removed,
+    };
+
     match verso_core::scan(config).await {
-        Ok(report) => match cli.format {
-            OutputFormat::Json => {
-                let json = if cli.pretty {
-                    serde_json::to_string_pretty(&report).unwrap()
-                } else {
-                    serde_json::to_string(&report).unwrap()
-                };
-                println!("{}", json);
+        Ok(report) => {
+            let rendered = render_output(&report, cli.format, cli.pretty, &html_opts);
+            if let Err(err) = write_or_print_output(&rendered, cli.format, cli.output.as_deref()) {
+                eprintln!("Error: {err}");
+                std::process::exit(1);
             }
-            OutputFormat::Text => {
-                print!("{}", format_report_text(&report));
-            }
-        },
+        }
         Err(e) => {
             eprintln!("Error: {}", e);
             std::process::exit(1);
@@ -338,6 +436,41 @@ mod tests {
     use super::*;
     use verso_core::report::{FindingCategory, Stats, Summary};
 
+    fn sample_report() -> Report {
+        let findings = vec![Finding {
+            finding_type: FindingType::ExposedPubkey,
+            severity: Severity::Critical,
+            description:
+                "1 unspent output(s) have exposed public keys (150000 sats at quantum risk)".into(),
+            details: serde_json::json!({
+                "total_sats_at_risk": 150_000,
+                "outputs": [{
+                    "address": "bc1pexample",
+                    "script_type": "P2tr",
+                    "reason": "Taproot scriptPubKey publishes the tweaked x-only public key",
+                    "amount_sats": 150_000,
+                    "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "vout": 0
+                }]
+            }),
+            correction: Some("Move funds to a fresh P2WPKH address.".into()),
+            category: FindingCategory::Finding,
+        }];
+        let warnings = vec![];
+        let summary = Summary::from_findings(&findings, &warnings);
+        Report {
+            findings,
+            warnings,
+            stats: Stats {
+                transactions_analyzed: 3,
+                addresses_derived: 20,
+                total_utxos: 1,
+                total_balance_sats: 150_000,
+            },
+            summary,
+        }
+    }
+
     #[test]
     fn test_parse_network_aliases() {
         assert_eq!(parse_network("mainnet").unwrap(), bitcoin::Network::Bitcoin);
@@ -361,36 +494,80 @@ mod tests {
 
     #[test]
     fn test_format_report_text_includes_quantum_and_findings() {
-        let findings = vec![Finding {
-            finding_type: FindingType::ExposedPubkey,
-            severity: Severity::Critical,
-            description:
-                "1 unspent output(s) have exposed public keys (150000 sats at quantum risk)".into(),
-            details: serde_json::json!({
-                "total_sats_at_risk": 150_000,
-                "outputs": [{ "address": "bc1p...", "amount_sats": 150_000 }]
-            }),
-            correction: Some("Move funds to a fresh P2WPKH address.".into()),
-            category: FindingCategory::Finding,
-        }];
-        let warnings = vec![];
-        let summary = Summary::from_findings(&findings, &warnings);
-        let report = Report {
-            findings,
-            warnings,
-            stats: Stats {
-                transactions_analyzed: 3,
-                addresses_derived: 20,
-                total_utxos: 1,
-                total_balance_sats: 150_000,
-            },
-            summary,
-        };
+        let report = sample_report();
         let text = format_report_text(&report);
         assert!(text.contains("Verso Privacy & Quantum Exposure Audit"));
         assert!(text.contains("Quantum risk: 1 funded output(s)"));
         assert!(text.contains("0.00150000 BTC (150000 sats)"));
         assert!(text.contains("[CRITICAL] ExposedPubkey"));
         assert!(text.contains("Fix: Move funds to a fresh P2WPKH address."));
+    }
+
+    #[test]
+    fn test_cli_parses_html_output_and_batch_flags() {
+        let cli = Cli::try_parse_from([
+            "verso",
+            "--batch",
+            "wallets.txt",
+            "--format",
+            "html",
+            "--output",
+            "audit.html",
+            "--network",
+            "mainnet",
+        ])
+        .expect("CLI should parse --batch + --format html + --output");
+        assert_eq!(cli.batch, Some(PathBuf::from("wallets.txt")));
+        assert_eq!(cli.format, OutputFormat::Html);
+        assert_eq!(cli.output, Some(PathBuf::from("audit.html")));
+        assert!(cli.descriptors.is_empty());
+    }
+
+    #[test]
+    fn test_cli_requires_descriptor_or_batch() {
+        let res = Cli::try_parse_from(["verso", "--format", "html"]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_cli_combines_positional_and_batch_file() {
+        let tmp =
+            std::env::temp_dir().join(format!("verso_cli_batch_test_{}.txt", std::process::id()));
+        std::fs::write(
+            &tmp,
+            "# wallets\nwpkh(tpubA/0/*)\ntr(tpubB/<0;1>/*)\nwpkh(tpubA/0/*)\n",
+        )
+        .unwrap();
+
+        let (merged, batch_mode, dups) =
+            resolve_descriptors(&["tr(tpubB/<0;1>/*)".to_string()], Some(&tmp)).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!(batch_mode);
+        assert_eq!(merged, vec!["tr(tpubB/<0;1>/*)", "wpkh(tpubA/0/*)"]);
+        assert_eq!(dups, 2);
+    }
+
+    #[test]
+    fn test_render_and_write_html_output_to_file() {
+        let report = sample_report();
+        let opts = HtmlReportOptions {
+            network: Some("mainnet".into()),
+            wallets_scanned: Some(1),
+            batch_mode: false,
+            duplicates_removed: 0,
+            ..Default::default()
+        };
+        let rendered = render_output(&report, OutputFormat::Html, false, &opts);
+        let tmp =
+            std::env::temp_dir().join(format!("verso_cli_html_out_{}.html", std::process::id()));
+        write_or_print_output(&rendered, OutputFormat::Html, Some(&tmp)).unwrap();
+        let written = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!(written.starts_with("<!DOCTYPE html>"));
+        assert!(written.contains("bc1pexample"));
+        assert!(!written.contains("http://"));
+        assert!(!written.contains("https://"));
     }
 }
