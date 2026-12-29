@@ -116,6 +116,16 @@ impl Detector for ExposedPubkeyDetector {
             }
         }
 
+        // Deterministic ordering: highest value at risk first, then address/outpoint.
+        at_risk.sort_by(|a, b| {
+            b.sats
+                .cmp(&a.sats)
+                .then_with(|| a.address.cmp(&b.address))
+                .then_with(|| a.txid.cmp(&b.txid))
+                .then_with(|| a.vout.cmp(&b.vout))
+        });
+        historical.sort_by(|a, b| a.address.cmp(&b.address).then_with(|| a.txid.cmp(&b.txid)));
+
         if !at_risk.is_empty() {
             let total: u64 = at_risk.iter().map(|e| e.sats).sum();
             let severity = if at_risk.iter().any(|e| {
@@ -467,5 +477,38 @@ mod tests {
             current.details["total_sats_at_risk"].as_u64().unwrap(),
             30_000
         );
+    }
+
+    #[test]
+    fn test_at_risk_outputs_sorted_by_sats_descending() {
+        let small = p2tr_addr();
+        let large = p2tr_addr();
+        let medium = p2tr_addr();
+        let t1 = make_txid(51);
+        let t2 = make_txid(52);
+        let t3 = make_txid(53);
+        let graph = MockGraphBuilder::new()
+            .with_address(small.clone())
+            .with_address(large.clone())
+            .with_address(medium.clone())
+            .with_receive_tx(t1, small.clone(), 10_000)
+            .with_utxo(t1, 0, small, 10_000, 1)
+            .with_receive_tx(t2, large.clone(), 500_000)
+            .with_utxo(t2, 0, large, 500_000, 1)
+            .with_receive_tx(t3, medium.clone(), 100_000)
+            .with_utxo(t3, 0, medium, 100_000, 1)
+            .build();
+        let findings = ExposedPubkeyDetector.detect(&graph, &ScanConfig::unit_test());
+        let current = findings
+            .iter()
+            .find(|f| f.finding_type == FindingType::ExposedPubkey)
+            .expect("expected ExposedPubkey finding");
+        let amounts: Vec<u64> = current.details["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["amount_sats"].as_u64().unwrap())
+            .collect();
+        assert_eq!(amounts, vec![500_000, 100_000, 10_000]);
     }
 }
