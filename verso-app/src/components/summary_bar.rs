@@ -38,6 +38,9 @@ pub fn SummaryBar(report: Report) -> Element {
                         "Quantum exposure · {quantum_utxos} UTXO(s)"
                     }
                 }
+                p { class: "form-hint quantum-caveat",
+                    "On-chain scan cannot see fork-chain reveals (e.g. 2017 BCH claims) or xpubs shared off-chain."
+                }
             }
             div { class: "stat-card",
                 span { class: "stat-number", "{report.findings.len()}" }

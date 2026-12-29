@@ -605,6 +605,9 @@ select.form-select:focus-visible {
   background: var(--bg-card);
 }
 
+.quantum-age { color: var(--high); }
+.quantum-caveat { margin: 0.35rem 0 0; }
+
 .details-table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
 .detail-key { width: 32%; color: var(--text-muted); padding: 0.35rem 0.7rem 0.35rem 0; vertical-align: top; }
 .detail-value { padding: 0.35rem 0; word-break: break-all; }

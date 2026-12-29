@@ -70,17 +70,32 @@ fn QuantumDetails(details: serde_json::Value) -> Element {
         .get("total_sats_at_risk")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let caveat = details
+        .get("scan_caveat")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
     rsx! {
         div { class: "quantum-block",
             p { class: "form-label", "Quantum exposure" }
             p { class: "mono", "{total} sats currently at risk" }
+            if !caveat.is_empty() {
+                p { class: "form-hint quantum-caveat", "{caveat}" }
+            }
             for item in outputs {
                 {
                     let address = item.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let script = item.get("script_type").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let reason = item.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let sats = item.get("amount_sats").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let first_reveal = item.get("first_reveal_height").and_then(|v| v.as_u64());
+                    let age_blocks = item.get("exposure_age_blocks").and_then(|v| v.as_u64());
+                    let age_human = item
+                        .get("exposure_age")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     rsx! {
                         div { class: "quantum-output",
                             div { class: "chain-value-row",
@@ -91,6 +106,14 @@ fn QuantumDetails(details: serde_json::Value) -> Element {
                             }
                             p { class: "form-hint", "{script} · {reason}" }
                             p { class: "mono", "{sats} sats" }
+                            if let Some(height) = first_reveal {
+                                p { class: "form-hint", "First reveal height · {height}" }
+                            }
+                            if !age_human.is_empty() {
+                                p { class: "form-hint quantum-age", "Exposure age · {age_human}" }
+                            } else if let Some(blocks) = age_blocks {
+                                p { class: "form-hint quantum-age", "Exposure age · {blocks} blocks" }
+                            }
                         }
                     }
                 }

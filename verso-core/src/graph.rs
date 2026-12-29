@@ -143,6 +143,16 @@ pub trait GraphView: Send + Sync {
     /// Number of confirmations for a transaction.
     fn confirmations(&self, txid: Txid) -> Option<u32>;
 
+    /// Confirmation block height of a transaction, if known and confirmed.
+    fn tx_height(&self, _txid: Txid) -> Option<u32> {
+        None
+    }
+
+    /// Current chain tip / highest known block height, if available.
+    fn tip_height(&self) -> Option<u32> {
+        None
+    }
+
     /// Fee rate of a transaction (None if parent txs are missing).
     fn fee_rate(&self, tx: &Transaction) -> Option<FeeRate>;
 
@@ -570,6 +580,26 @@ impl GraphView for WalletGraph {
         None
     }
 
+    fn tx_height(&self, txid: Txid) -> Option<u32> {
+        for wallet in &self.wallets {
+            let w = wallet.as_wallet();
+            if let Some(wallet_tx) = w.get_tx(txid) {
+                return match wallet_tx.chain_position {
+                    ChainPosition::Confirmed { anchor, .. } => Some(anchor.block_id.height),
+                    ChainPosition::Unconfirmed { .. } => None,
+                };
+            }
+        }
+        None
+    }
+
+    fn tip_height(&self) -> Option<u32> {
+        self.wallets
+            .iter()
+            .map(|wallet| wallet.as_wallet().latest_checkpoint().height())
+            .max()
+    }
+
     fn fee_rate(&self, tx: &Transaction) -> Option<FeeRate> {
         // Sum inputs
         let mut in_total: u64 = 0;
@@ -638,6 +668,8 @@ pub struct MockWalletGraph {
     output_map: HashMap<Txid, Vec<OutputInfo>>,
     utxo_list: Vec<MockUtxo>,
     confirmations_map: HashMap<Txid, u32>,
+    tx_heights: HashMap<Txid, u32>,
+    tip_height: Option<u32>,
     _network: Network,
 }
 
@@ -719,6 +751,22 @@ impl GraphView for MockWalletGraph {
         self.confirmations_map.get(&txid).copied()
     }
 
+    fn tx_height(&self, txid: Txid) -> Option<u32> {
+        if let Some(height) = self.tx_heights.get(&txid).copied() {
+            return Some(height);
+        }
+        match (self.tip_height, self.confirmations_map.get(&txid).copied()) {
+            (Some(tip), Some(confs)) if confs > 0 => {
+                Some(tip.saturating_sub(confs).saturating_add(1))
+            }
+            _ => None,
+        }
+    }
+
+    fn tip_height(&self) -> Option<u32> {
+        self.tip_height
+    }
+
     fn fee_rate(&self, tx: &Transaction) -> Option<FeeRate> {
         // Sum inputs from output_map of parent txids
         let mut in_total: u64 = 0;
@@ -790,6 +838,8 @@ impl MockGraphBuilder {
                 output_map: HashMap::new(),
                 utxo_list: Vec::new(),
                 confirmations_map: HashMap::new(),
+                tx_heights: HashMap::new(),
+                tip_height: None,
                 _network: Network::Regtest,
             },
         }
@@ -1046,6 +1096,45 @@ impl MockGraphBuilder {
     /// Set the confirmation count for a transaction.
     pub fn with_confirmations(mut self, txid: Txid, confs: u32) -> Self {
         self.graph.confirmations_map.insert(txid, confs);
+        self
+    }
+
+    /// Set the confirmation block height for a transaction.
+    pub fn with_tx_height(mut self, txid: Txid, height: u32) -> Self {
+        self.graph.tx_heights.insert(txid, height);
+        self
+    }
+
+    /// Set the current chain tip / highest known block height.
+    pub fn with_tip_height(mut self, height: u32) -> Self {
+        self.graph.tip_height = Some(height);
+        self
+    }
+
+    /// Add a spend transaction with explicit unlocking data per input.
+    ///
+    /// `unlocks` is a list of `(script_sig, witness_stack)` parallel to `inputs`.
+    /// Used by quantum-exposure tests that need real `scriptSig` / witness bytes.
+    pub fn with_spend_tx_unlocks(
+        mut self,
+        txid: Txid,
+        inputs: Vec<(Txid, u32, u64)>,
+        outputs: Vec<(Address, u64, bool)>,
+        unlocks: Vec<(ScriptBuf, Vec<Vec<u8>>)>,
+    ) -> Self {
+        self = self.with_spend_tx(txid, inputs, outputs);
+        if let Some(tx) = self.graph.tx_map.get_mut(&txid) {
+            for (idx, (script_sig, witness_stack)) in unlocks.into_iter().enumerate() {
+                if let Some(txin) = tx.input.get_mut(idx) {
+                    txin.script_sig = script_sig;
+                    let mut witness = bitcoin::Witness::new();
+                    for item in witness_stack {
+                        witness.push(item);
+                    }
+                    txin.witness = witness;
+                }
+            }
+        }
         self
     }
 
